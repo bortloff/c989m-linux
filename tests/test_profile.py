@@ -11,7 +11,7 @@ import tempfile
 import tomllib
 import unittest
 
-from c989m.codec import parse_key_spec
+from c989m.codec import WHEEL_NAMES, parse_key_spec, parse_wheel_func
 from c989m.profile import (
     apply_profile,
     cmd_profile,
@@ -396,7 +396,7 @@ class TestExportAndRoundTrip(unittest.TestCase):
         self.assertIn("settings", exported)
         self.assertEqual(exported["lighting"]["mode"], "user")
         self.assertTrue(exported["lighting"]["per_key"]["activate"])
-        self.assertEqual(exported["wheel"]["4"]["func"], 4)
+        self.assertEqual(exported["wheel"]["4"]["func"], "hscroll")
 
         toml_text = dump_profile_toml(exported)
         reloaded = tomllib.loads(toml_text)
@@ -412,6 +412,57 @@ class TestExportAndRoundTrip(unittest.TestCase):
         exported = export_profile_dict(dev, tables=["wheel"])
         self.assertEqual(dev.reads, [0x24])
         self.assertEqual(list(exported.keys()), ["wheel"])
+
+    def test_wheel_modes_4_and_5_parse_format_and_profile_roundtrip(self) -> None:
+        for alias in ("hscroll", "horizontal-scroll", "horizontal_scroll", "horiz-scroll", "func4", "4", 4):
+            self.assertEqual(parse_wheel_func(alias), 4, f"alias={alias!r}")
+        for alias in (
+            "backlight",
+            "kb-brightness",
+            "kbd-brightness",
+            "keyboard-brightness",
+            "keyboard-backlight",
+            "func5",
+            "5",
+            5,
+        ):
+            self.assertEqual(parse_wheel_func(alias), 5, f"alias={alias!r}")
+        self.assertEqual(WHEEL_NAMES[4], "hscroll")
+        self.assertEqual(WHEEL_NAMES[5], "backlight")
+
+        dev = MemoryDevice.from_backup_dir(BACKUP_DIR)
+        prof = parse_profile_dict(
+            {
+                "wheel": {
+                    "1": {"func": "horizontal-scroll", "color": "#11aa22"},
+                    "2": {"func": "kb-brightness", "color": "#ff8800"},
+                    "3": {"func": "func4", "color": "#00ccff"},
+                    "4": {"func": "keyboard-backlight", "color": "#aa00ff"},
+                }
+            }
+        )
+        res = apply_profile(dev, prof)
+        self.assertEqual(res.written_tables, ["wheel"])
+        wheel_bytes = bytes(dev.read_table(0x24))
+        self.assertEqual(wheel_bytes[0], 4)
+        self.assertEqual(wheel_bytes[4], 5)
+        self.assertEqual(wheel_bytes[8], 4)
+        self.assertEqual(wheel_bytes[12], 5)
+
+        exported = export_profile_dict(dev, tables=["wheel"])
+        self.assertEqual(exported["wheel"]["1"]["func"], "hscroll")
+        self.assertEqual(exported["wheel"]["2"]["func"], "backlight")
+        self.assertEqual(exported["wheel"]["3"]["func"], "hscroll")
+        self.assertEqual(exported["wheel"]["4"]["func"], "backlight")
+
+        toml_text = dump_profile_toml(exported)
+        self.assertIn('func = "hscroll"', toml_text)
+        self.assertIn('func = "backlight"', toml_text)
+        reloaded = parse_profile_dict(tomllib.loads(toml_text))
+        dev.writes.clear()
+        self.assertFalse(plan_profile(dev, reloaded).has_changes)
+        apply_profile(dev, reloaded)
+        self.assertEqual(dev.writes, [])
 
 
 class TestProfileCLI(unittest.TestCase):

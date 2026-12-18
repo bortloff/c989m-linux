@@ -110,13 +110,12 @@ class TestProbePaletteAndGroups(unittest.TestCase):
             "all",
         }
         self.assertTrue(expected_groups.issubset(PROBE_GROUPS.keys()))
-        self.assertEqual(
-            PROBE_GROUPS["uncertain"],
-            ["NUMLOCK", "KP_ASTERISK", "KP_7", "LEFT", "DOWN", "KP_MINUS"],
-        )
+        self.assertEqual(PROBE_GROUPS["uncertain"], [])
+        self.assertEqual(PROBE_GROUPS["inferred"], [])
 
         for group_name, keys in PROBE_GROUPS.items():
-            self.assertGreater(len(keys), 0, f"Group '{group_name}' should not be empty")
+            if group_name not in ("uncertain", "inferred"):
+                self.assertGreater(len(keys), 0, f"Group '{group_name}' should not be empty")
             for spec in keys:
                 slot = resolve_led_slot(spec)
                 self.assertTrue(0 <= slot < LED_SLOTS)
@@ -140,21 +139,10 @@ class TestProbePaletteAndGroups(unittest.TestCase):
 
 
 class TestBuildProbeBatches(unittest.TestCase):
-    def test_default_group_is_uncertain_single_batch(self) -> None:
-        batches = build_probe_batches()
-        self.assertEqual(len(batches), 1)
-        b = batches[0]
-        self.assertEqual(b.index, 1)
-        self.assertEqual(b.total_batches, 1)
-        self.assertEqual(len(b.entries), 6)
-        self.assertEqual(
-            [e.label for e in b.entries],
-            ["NUMLOCK", "KP_ASTERISK", "KP_7", "LEFT", "DOWN", "KP_MINUS"],
-        )
-        self.assertEqual(
-            [(e.color_name, e.color_hex) for e in b.entries],
-            PROBE_PALETTE,
-        )
+    def test_default_uncertain_and_inferred_groups_are_empty_when_all_verified(self) -> None:
+        self.assertEqual(build_probe_batches(), [])
+        self.assertEqual(build_probe_batches(group="uncertain"), [])
+        self.assertEqual(build_probe_batches(group="inferred"), [])
 
     def test_multibatch_chunking_numpad(self) -> None:
         batches = build_probe_batches(group="numpad")
@@ -182,22 +170,26 @@ class TestBuildProbeBatches(unittest.TestCase):
         self.assertEqual(b.entries[2].status, "verified")
 
     def test_only_inferred_filters_verified_and_unmapped(self) -> None:
-        # Row 2 contains LED-verified W (slot 39)
+        # Row 2 is 100% LED-verified -> only_inferred returns empty list
         row2_all = build_probe_batches(group="row2", only_inferred=False)
         row2_inf = build_probe_batches(group="row2", only_inferred=True)
-        all_labels = [e.label for b in row2_all for e in b.entries]
-        inf_labels = [e.label for b in row2_inf for e in b.entries]
-        self.assertIn("W", all_labels)
-        self.assertNotIn("W", inf_labels)
-        self.assertEqual(len(all_labels) - 1, len(inf_labels))
+        self.assertTrue(len(row2_all) > 0)
+        self.assertEqual(row2_inf, [])
+
+        # Row 5 (including LEFT = 99) is now 100% LED-verified -> only_inferred returns empty list
+        row5_all = build_probe_batches(group="row5", only_inferred=False)
+        row5_inf = build_probe_batches(group="row5", only_inferred=True)
+        all_labels = [e.label for b in row5_all for e in b.entries]
+        self.assertIn("LEFT", all_labels)
+        self.assertEqual(row5_inf, [])
 
         # Only verified slots -> empty batch list
         self.assertEqual(build_probe_batches(slots=["W", "A", "S", "D"], only_inferred=True), [])
 
     def test_batch_size_limits_and_invalid_inputs(self) -> None:
-        batches = build_probe_batches(group="uncertain", batch_size=2)
-        self.assertEqual(len(batches), 3)
-        self.assertEqual([len(b.entries) for b in batches], [2, 2, 2])
+        batches = build_probe_batches(group="macros", batch_size=2)
+        self.assertEqual(len(batches), 4)
+        self.assertEqual([len(b.entries) for b in batches], [2, 2, 2, 2])
 
         batches_one = build_probe_batches(slots=["NUMLOCK", "LEFT"], batch_size=1)
         self.assertEqual(len(batches_one), 2)
@@ -217,17 +209,16 @@ class TestBuildProbeBatches(unittest.TestCase):
             build_probe_batches(slots=[])
 
     def test_format_batch_legend(self) -> None:
-        batch = build_probe_batches(group="uncertain")[0]
+        batch = build_probe_batches(slots=["LEFT"])[0]
         legend = format_batch_legend(batch)
-        self.assertIn("Batch 1/1 (6 key(s)):", legend)
+        self.assertIn("Batch 1/1 (1 key(s)):", legend)
         self.assertIn("Color", legend)
         self.assertIn("Expected Key", legend)
         self.assertIn("RED", legend)
         self.assertIn("#ff0000", legend)
-        self.assertIn("NUMLOCK", legend)
-        self.assertIn("r1,c14", legend)
-        self.assertIn("MAGENTA", legend)
-        self.assertIn("KP_MINUS", legend)
+        self.assertIn("LEFT", legend)
+        self.assertIn("r5,c9", legend)
+        self.assertIn("verified", legend)
 
 
 class TestBuildProbeLightingTable(unittest.TestCase):
@@ -235,7 +226,9 @@ class TestBuildProbeLightingTable(unittest.TestCase):
         self.orig = (BACKUPS_DIR / TABLES["lighting"].filename).read_bytes()
 
     def test_builds_valid_user_mode_payload_preserving_presets(self) -> None:
-        batch = build_probe_batches(group="uncertain")[0]
+        batch = build_probe_batches(
+            slots=["NUMLOCK", "KP_ASTERISK", "KP_7", "LEFT", "DOWN", "KP_MINUS"]
+        )[0]
         payload = build_probe_lighting_table(self.orig, batch, brightness=4)
 
         val = validate_table_payload("lighting", payload)
@@ -267,9 +260,9 @@ class TestBuildProbeLightingTable(unittest.TestCase):
         expected_rgb = {
             32: b"\x80\xff\x00\x00",   # NUMLOCK RED
             34: b"\x80\x00\xff\x00",   # KP_ASTERISK GREEN
-            51: b"\x80\x00\x44\xff",   # KP_7 BLUE
-            100: b"\x80\xff\xff\x00",  # LEFT YELLOW
-            101: b"\x80\x00\xff\xff",  # DOWN CYAN
+            50: b"\x80\x00\x44\xff",   # KP_7 BLUE
+            99: b"\x80\xff\xff\x00",   # LEFT YELLOW
+            100: b"\x80\x00\xff\xff",  # DOWN CYAN
             122: b"\x80\xff\x00\xff",  # KP_MINUS MAGENTA
         }
         for slot in range(LED_SLOTS):
@@ -284,7 +277,7 @@ class TestBuildProbeLightingTable(unittest.TestCase):
             )
 
     def test_rejects_invalid_brightness_empty_batch_and_corrupt_original(self) -> None:
-        batch = build_probe_batches(group="uncertain")[0]
+        batch = build_probe_batches(slots=["LEFT"])[0]
         for bad_bri in (0, -1, 7, True):
             with self.assertRaises(ValueError):
                 build_probe_lighting_table(self.orig, batch, brightness=bad_bri)  # type: ignore[arg-type]
@@ -304,7 +297,7 @@ class TestSaveOriginalLighting(unittest.TestCase):
         self.orig = (BACKUPS_DIR / TABLES["lighting"].filename).read_bytes()
 
     def test_save_preserves_existing_valid_backup_unless_overwrite(self) -> None:
-        batch = build_probe_batches(group="uncertain")[0]
+        batch = build_probe_batches(slots=["LEFT"])[0]
         probe_bytes = build_probe_lighting_table(self.orig, batch)
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -355,7 +348,7 @@ class TestRunProbeLightAndRestore(unittest.TestCase):
         self.dev.writes.clear()
 
     def test_dry_run_performs_zero_writes_and_no_backup_file(self) -> None:
-        batch = build_probe_batches(group="uncertain")[0]
+        batch = build_probe_batches(group="numpad")[0]
         with tempfile.TemporaryDirectory() as tmp:
             backup_path = pathlib.Path(tmp) / "backup.bin"
             res = run_probe_light(
@@ -374,7 +367,7 @@ class TestRunProbeLightAndRestore(unittest.TestCase):
             self.assertTrue(validate_table_payload("lighting", res.probe_payload).valid)
 
     def test_restore_after_writes_probe_then_restores_original(self) -> None:
-        batch = build_probe_batches(group="uncertain")[0]
+        batch = build_probe_batches(group="numpad")[0]
         seen_during_wait: list[bytes] = []
 
         def fake_wait() -> None:
@@ -400,7 +393,7 @@ class TestRunProbeLightAndRestore(unittest.TestCase):
             self.assertEqual(backup_path.read_bytes(), self.orig)
 
     def test_restore_after_restores_even_on_keyboard_interrupt(self) -> None:
-        batch = build_probe_batches(group="uncertain")[0]
+        batch = build_probe_batches(group="numpad")[0]
 
         def interrupt_wait() -> None:
             # Confirm probe is lit before interrupt
@@ -423,7 +416,7 @@ class TestRunProbeLightAndRestore(unittest.TestCase):
             self.assertEqual(backup_path.read_bytes(), self.orig)
 
     def test_restore_after_with_hold_seconds_uses_sleep(self) -> None:
-        batch = build_probe_batches(group="uncertain")[0]
+        batch = build_probe_batches(group="numpad")[0]
         with tempfile.TemporaryDirectory() as tmp:
             backup_path = pathlib.Path(tmp) / "backup.bin"
             with mock.patch("c989m.probe.time.sleep") as mock_sleep:
@@ -439,7 +432,7 @@ class TestRunProbeLightAndRestore(unittest.TestCase):
             self.assertEqual(bytes(self.dev.read_table(LIGHTING_READ_OP)), self.orig)
 
     def test_no_restore_preserves_original_backup_across_multiple_probes_then_restores(self) -> None:
-        batch1 = build_probe_batches(group="uncertain")[0]
+        batch1 = build_probe_batches(group="numpad")[0]
         batch2 = build_probe_batches(group="macros")[0]
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -518,7 +511,7 @@ class TestRunProbeLightAndRestore(unittest.TestCase):
 
             # Readback mismatch raises RuntimeError and keeps backup file intact
             bad_dev = CorruptLightingReadbackDevice.from_backup_dir(BACKUPS_DIR)
-            batch = build_probe_batches(group="uncertain")[0]
+            batch = build_probe_batches(group="numpad")[0]
             backup_path = pathlib.Path(tmp) / "orig.bin"
             run_probe_light(bad_dev, batch, backup_path=backup_path, restore_after=False)
             with self.assertRaises(RuntimeError):
@@ -535,7 +528,8 @@ class TestCoverageReport(unittest.TestCase):
         led_inf = len(LED_SLOTS_INFO) - led_ver
 
         self.assertIn(f"verified: {km_ver}, inferred: {km_inf}", report)
-        self.assertIn(f"verified: {led_ver}, inferred: {led_inf}", report)
+        self.assertIn("verified: 114, inferred: 0", report)
+        self.assertIn("All 114/114 mapped LED slots are hardware-verified", report)
         for group_name in ("uncertain", "macros", "nav", "numpad", "bottom", "row0", "row6", "inferred", "all"):
             self.assertIn(group_name, report)
 
@@ -556,7 +550,11 @@ class TestProbeCLI(unittest.TestCase):
 
         rc, out, _ = _run_probe_cli(["probe", "plan", "--group", "uncertain"], dev=None)
         self.assertEqual(rc, 0)
-        self.assertIn("1 batch(es)", out)
+        self.assertIn("All 114/114 mapped LED slots are hardware-verified", out)
+
+        rc, out, _ = _run_probe_cli(["probe", "plan", "--group", "numpad"], dev=None)
+        self.assertEqual(rc, 0)
+        self.assertIn("3 batch(es)", out)
         self.assertIn("NUMLOCK", out)
         self.assertIn("RED", out)
 
@@ -574,9 +572,18 @@ class TestProbeCLI(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             backup_file = str(pathlib.Path(tmp) / "probe-0x12.bin")
 
+            # Empty uncertain group exits 0 cleanly without flashing
+            rc, out, _ = _run_probe_cli(
+                ["probe", "light", "--group", "uncertain", "--backup-file", backup_file],
+                dev=dev,
+            )
+            self.assertEqual(rc, 0)
+            self.assertIn("All 114/114 mapped LED slots are hardware-verified", out)
+            self.assertEqual(len(dev.writes), 0)
+
             # Dry run
             rc, out, _ = _run_probe_cli(
-                ["probe", "light", "--group", "uncertain", "--dry-run", "--backup-file", backup_file],
+                ["probe", "light", "--group", "numpad", "--dry-run", "--backup-file", backup_file],
                 dev=dev,
             )
             self.assertEqual(rc, 0)
@@ -590,7 +597,7 @@ class TestProbeCLI(unittest.TestCase):
                     "probe",
                     "light",
                     "--group",
-                    "uncertain",
+                    "numpad",
                     "--no-restore",
                     "--backup-file",
                     backup_file,
@@ -626,7 +633,7 @@ class TestProbeCLI(unittest.TestCase):
             default_tmp = str(pathlib.Path(tmp) / "default-0x12.bin")
             with mock.patch("c989m.probe.DEFAULT_BACKUP_PATH", default_tmp):
                 rc_def, out_def, _ = _run_probe_cli(
-                    ["probe", "light", "--group", "uncertain", "--no-restore", "--backup-file", default_tmp],
+                    ["probe", "light", "--group", "numpad", "--no-restore", "--backup-file", default_tmp],
                     dev=dev_def,
                 )
             self.assertEqual(rc_def, 0)
@@ -668,7 +675,7 @@ class TestProbeCLI(unittest.TestCase):
             # Interactive Ctrl-C during probe light restores original & exits 130
             with mock.patch("builtins.input", side_effect=KeyboardInterrupt):
                 rc, out, _ = _run_probe_cli(
-                    ["probe", "light", "--group", "uncertain", "--backup-file", backup_file],
+                    ["probe", "light", "--group", "numpad", "--backup-file", backup_file],
                     dev=dev,
                 )
             self.assertEqual(rc, 130)
@@ -682,7 +689,7 @@ class TestProbeCLI(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             _run_probe_cli(["probe", "restore"], dev=None)
         with self.assertRaises(ValueError):
-            _run_probe_cli(["probe", "light", "--group", "uncertain", "--batch", "2"], dev=dev)
+            _run_probe_cli(["probe", "light", "--group", "macros", "--batch", "3"], dev=dev)
         self.assertEqual(DEFAULT_BACKUP_PATH, "~/.cache/c989m/probe-restore-0x12.bin")
 
 

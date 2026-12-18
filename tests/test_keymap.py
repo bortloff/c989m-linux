@@ -41,43 +41,36 @@ class TestKeymapAnchorsAndIntegrity(unittest.TestCase):
             self.assertEqual((info.row, info.col), divmod(slot, 18))
 
     def test_verified_led_hardware_anchors(self) -> None:
-        expected = {
-            # Original lighting_0x12.bin anchors
-            "W": 39,
-            "A": 56,
-            "S": 57,
-            "D": 58,
-            # Batch 1-3 live hardware LED probes (18 slots)
-            "KP_SLASH": 33,
-            "LFN": 72,
-            "LWIN": 92,
-            "LALT": 93,
-            "LSPACE": 94,
-            "RALT": 95,
-            "RFN": 96,
-            "MENU": 97,
-            "RCTRL": 98,
-            "RIGHT": 99,
-            "BACKSPACE": 103,
-            "RSPACE": 109,
-            "PRTSC": 112,
-            "SCRLK": 113,
-            "PAUSE": 115,
-            "INSERT": 116,
-            "PGUP": 118,
-            "PGDN": 121,
+        # 9 corrected live-probed matrix positions
+        corrected = {
+            "KP_7": (50, "verified"),
+            "KP_8": (51, "verified"),
+            "KP_9": (52, "verified"),
+            "BACKSLASH": (67, "verified"),
+            "ENTER": (85, "verified"),
+            "LEFT": (99, "verified"),
+            "DOWN": (100, "verified"),
+            "UP": (101, "verified"),
+            "RIGHT": (102, "verified"),
         }
-        for name, slot in expected.items():
+        for name, (slot, expected_status) in corrected.items():
+            self.assertEqual(keymap.KEYMAP_NAME_TO_SLOT[name], slot)
+            self.assertEqual(keymap.KEYMAP_SLOT_TO_NAME[slot], name)
             self.assertEqual(keymap.LED_NAME_TO_SLOT[name], slot)
             self.assertEqual(keymap.LED_SLOT_TO_NAME[slot], name)
-            self.assertEqual(keymap.LED_SLOT_STATUS[slot], "verified")
+            self.assertEqual(keymap.LED_SLOT_STATUS[slot], expected_status)
             info = keymap.LED_SLOTS_INFO[slot]
             self.assertEqual(info.name, name)
-            self.assertEqual(info.status, "verified")
+            self.assertEqual(info.status, expected_status)
             self.assertEqual((info.row, info.col), divmod(slot, 18))
 
+        # All 114 / 114 LED slots are hardware-verified (0 inferred)
         verified_leds = {s for s, st in keymap.LED_SLOT_STATUS.items() if st == "verified"}
-        self.assertEqual(verified_leds, set(expected.values()))
+        inferred_leds = {s for s, st in keymap.LED_SLOT_STATUS.items() if st == "inferred"}
+        self.assertEqual(len(verified_leds), 114)
+        self.assertEqual(inferred_leds, set())
+        self.assertEqual(keymap.LED_SLOT_TO_NAME[99], "LEFT")
+        self.assertEqual(verified_leds | inferred_leds, set(keymap.LED_SLOTS_INFO.keys()))
 
     def test_uniqueness_bounds_and_consistency(self) -> None:
         # Keymap bijection & bounds
@@ -213,6 +206,15 @@ class TestResolutionAndFormatting(unittest.TestCase):
         self.assertEqual(keymap.resolve_key_slot("lfn"), 72)
         self.assertEqual(keymap.resolve_key_slot("rfn"), 96)
         self.assertEqual(keymap.resolve_key_slot("kp-enter"), 106)
+        self.assertEqual(keymap.resolve_key_slot("kp_7"), 50)
+        self.assertEqual(keymap.resolve_key_slot("kp_8"), 51)
+        self.assertEqual(keymap.resolve_key_slot("kp_9"), 52)
+        self.assertEqual(keymap.resolve_key_slot("backslash"), 67)
+        self.assertEqual(keymap.resolve_key_slot("enter"), 85)
+        self.assertEqual(keymap.resolve_key_slot("left"), 99)
+        self.assertEqual(keymap.resolve_key_slot("down"), 100)
+        self.assertEqual(keymap.resolve_key_slot("up"), 101)
+        self.assertEqual(keymap.resolve_key_slot("right"), 102)
         self.assertEqual(keymap.resolve_key_slot("slot17"), 17)
         self.assertEqual(keymap.resolve_key_slot("SLOT_17"), 17)
         self.assertEqual(keymap.resolve_key_slot("17"), 17)
@@ -266,8 +268,10 @@ class TestResolutionAndFormatting(unittest.TestCase):
         self.assertEqual(len(km_ver), 13)  # 8 left-column + F1..F5
 
         led_ver = keymap.list_slots("led", status="verified")
-        self.assertEqual(len(led_ver), 22)
-        self.assertTrue({"W", "A", "S", "D", "RSPACE", "LFN", "RFN", "BACKSPACE"}.issubset({it.name for it in led_ver}))
+        led_inf = keymap.list_slots("led", status="inferred")
+        self.assertEqual(len(led_ver), 114)
+        self.assertEqual(led_inf, [])
+        self.assertTrue({"W", "A", "S", "D", "RSPACE", "LFN", "RFN", "BACKSPACE", "KP_7", "KP_8", "KP_9", "BACKSLASH", "ENTER", "LEFT", "DOWN", "UP", "RIGHT"}.issubset({it.name for it in led_ver}))
 
         with self.assertRaises(ValueError):
             keymap.list_slots("invalid")

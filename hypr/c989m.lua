@@ -112,6 +112,11 @@ local config = {
     -- that keysym so CUT (F20) only triggers your C989M action.
     unbind_f20_micmute = true,
 
+    -- Float `c989m-gui` by default at its natural layout size (centered) so
+    -- tiling layouts do not squish the keyboard canvas.
+    float_gui = true,
+    gui_size = { 1280, 800 },
+
     -- RGB colors (6-digit hex, no leading `#`).
     -- Reads live matugen palette from `HLDE.raw_color(...)` with safe fallbacks.
     colors = {
@@ -463,9 +468,26 @@ if config.sync_matugen_on_start then
     end)
 end
 
+--------------------------------------------------------------------------------
+-- Window Rules: Float `c989m-gui` Cleanly at Its Natural Layout Size
+--------------------------------------------------------------------------------
+local gui_window_rule = nil
+if config.float_gui and type(hl.window_rule) == "function" then
+    local gui_w = math.floor((type(config.gui_size) == "table" and tonumber(config.gui_size[1])) or 1280)
+    local gui_h = math.floor((type(config.gui_size) == "table" and tonumber(config.gui_size[2])) or 800)
+    gui_window_rule = hl.window_rule({
+        name = "c989m-gui-float",
+        match = { class = "^(c989m-gui|Cloud Nine C989M)$" },
+        float = true,
+        size = string.format("%d %d", gui_w, gui_h),
+        center = true,
+    })
+end
+
 return {
     config = config,
     hook_script = hook_script,
     c989mctl = c989mctl_bin,
     build_c989m_cmd = build_c989m_cmd,
+    gui_window_rule = gui_window_rule,
 }

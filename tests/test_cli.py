@@ -67,6 +67,21 @@ class TestCLIIntegration(unittest.TestCase):
         self.assertIn("slot 55 (CAPSLOCK) -> esc", out)
         self.assertEqual(dev.writes[-1][0], TABLES["top"].write_op)
 
+    def test_wheel_cli_supports_hscroll_and_backlight_modes(self) -> None:
+        dev = MemoryDevice.from_backup_dir(BACKUPS_DIR)
+        rc, out = self._run(["wheel", "3", "--func", "horizontal-scroll", "--color", "112233"], dev=dev)
+        self.assertEqual(rc, 0)
+        self.assertIn("func=hscroll", out)
+
+        rc, out = self._run(["wheel", "4", "--func", "kb-brightness", "--color", "445566"], dev=dev)
+        self.assertEqual(rc, 0)
+        self.assertIn("func=backlight", out)
+
+        rc, status_out = self._run(["status"], dev=dev)
+        self.assertEqual(rc, 0)
+        self.assertIn("3:hscroll(#112233)", status_out)
+        self.assertIn("4:backlight(#445566)", status_out)
+
     def test_profile_cross_module_with_expanded_keymap_names_and_restore(self) -> None:
         dev = MemoryDevice.from_backup_dir(BACKUPS_DIR)
 
@@ -142,9 +157,14 @@ bindings = { CAPSLOCK = "esc", M1 = "f13" }
         # Offline report & plan require no device
         rc, rep = self._run(["probe", "report"], dev=None)
         self.assertEqual(rc, 0)
-        self.assertIn("uncertain", rep)
+        self.assertIn("verified: 114, inferred: 0", rep)
+        self.assertIn("All 114/114 mapped LED slots are hardware-verified", rep)
 
-        rc, plan = self._run(["probe", "plan", "--group", "uncertain"], dev=None)
+        rc, empty_plan = self._run(["probe", "plan", "--group", "uncertain"], dev=None)
+        self.assertEqual(rc, 0)
+        self.assertIn("All 114/114 mapped LED slots are hardware-verified", empty_plan)
+
+        rc, plan = self._run(["probe", "plan", "--group", "numpad"], dev=None)
         self.assertEqual(rc, 0)
         self.assertIn("NUMLOCK", plan)
         self.assertIn("RED", plan)
@@ -159,7 +179,7 @@ bindings = { CAPSLOCK = "esc", M1 = "f13" }
                     "probe",
                     "light",
                     "--group",
-                    "uncertain",
+                    "numpad",
                     "--no-restore",
                     "--backup-file",
                     str(bak),

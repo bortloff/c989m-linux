@@ -1,0 +1,19 @@
+[package]
+name = "c989m-gui"
+description = "Native Linux desktop configurator for the Cloud Nine C989M (ErgoFS) keyboard"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+c989m-core = { path = "../c989m-core" }
+eframe = { version = "0.33", default-features = false, features = ["glow", "wayland", "x11"] }
+egui = { version = "0.33", default-features = false }
+png = "0.18"
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }

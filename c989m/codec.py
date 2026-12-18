@@ -31,14 +31,25 @@ WHEEL_FUNCS: dict[str, int] = {
     "task": 1,
     "scroll": 2,
     "brightness": 3,
+    "hscroll": 4,
+    "horizontal-scroll": 4,
+    "horizontal_scroll": 4,
+    "horiz-scroll": 4,
+    "func4": 4,
+    "backlight": 5,
+    "kb-brightness": 5,
+    "kbd-brightness": 5,
+    "keyboard-brightness": 5,
+    "keyboard-backlight": 5,
+    "func5": 5,
 }
 WHEEL_NAMES: dict[int, str] = {
     0: "volume",
     1: "task",
     2: "scroll",
     3: "brightness",
-    4: "func4",
-    5: "func5",
+    4: "hscroll",
+    5: "backlight",
 }
 
 MOD_BITS: dict[str, int] = {
@@ -180,6 +191,8 @@ def parse_mode(s: str | int) -> int:
 
 
 def parse_wheel_func(s: str | int) -> int:
+    if isinstance(s, bool):
+        raise ValueError(f"Wheel function must be 0..5 or a known name, got {s!r}")
     if isinstance(s, int):
         val = s
     else:

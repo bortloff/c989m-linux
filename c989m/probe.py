@@ -1,6 +1,6 @@
-"""Flash-frugal per-key LED & matrix slot verification helper for Cloud Nine C989M.
+"""Flash-frugal 6-color per-key LED hardware tester & matrix probe for Cloud Nine C989M.
 
-Allows visually confirming ``inferred`` slots from ``c989m.keymap`` on physical
+Tests physical LEDs and matrix slot mappings from ``c989m.keymap`` on live
 hardware using up to 6 distinct colors per single SPI flash write (via the
 verified ``0x12``/``0x13`` lighting read-modify-write protocol only), with
 mandatory pre-write recovery backup and automatic restore safety.
@@ -46,11 +46,11 @@ PROBE_PALETTE: list[tuple[str, str]] = [
 
 _CURATED_GROUPS: dict[str, tuple[str, list[str]]] = {
     "uncertain": (
-        "Next 6 highest-uncertainty inferred slots (fits in 1 flash)",
-        ["NUMLOCK", "KP_ASTERISK", "KP_7", "LEFT", "DOWN", "KP_MINUS"],
+        "Remaining unverified LED slots (none — all 114/114 hardware-verified)",
+        [],
     ),
     "macros": (
-        "Left-column macro & edit keys (verify LED alignment with verified keymap)",
+        "Left-column macro & edit keys",
         ["M1", "M2", "M3", "M4", "COPY", "PASTE", "CUT", "SELECT_ALL"],
     ),
     "nav": (
@@ -593,14 +593,25 @@ def format_coverage_report() -> str:
             f"{batches_all:7d} | {batches_inf:8d} | {desc}"
         )
 
-    lines.extend(
-        [
-            "",
-            "Quick start (1 flash write for the 6 highest-uncertainty slots):",
-            "  c989mctl probe plan --group uncertain",
-            "  c989mctl probe light --group uncertain",
-        ]
-    )
+    if led_inferred == 0:
+        lines.extend(
+            [
+                "",
+                f"All {led_verified}/{led_mapped} mapped LED slots are hardware-verified (100%).",
+                "6-color LED hardware test quick start:",
+                "  c989mctl probe plan --group numpad",
+                "  c989mctl probe light --group numpad",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                "",
+                "Quick start (remaining unverified LED slot(s)):",
+                "  c989mctl probe plan --group uncertain",
+                "  c989mctl probe light --group uncertain",
+            ]
+        )
     return "\n".join(lines)
 
 
@@ -630,7 +641,7 @@ def register_subcommand(subparsers: argparse._SubParsersAction[Any]) -> argparse
     """Register the `probe` CLI subcommand tree on an argparse subparsers group."""
     p_probe = subparsers.add_parser(
         "probe",
-        help="Safely verify inferred LED/matrix slots using 6-color per-key flashes",
+        help="6-color per-key LED hardware tester & matrix verification probe",
     )
     probe_sub = p_probe.add_subparsers(dest="probe_cmd", required=True)
 
@@ -741,6 +752,19 @@ def _format_restore_command(backup_file_arg: str) -> str:
     return f"c989mctl probe restore --backup-file {shlex.quote(backup_file_arg)}"
 
 
+def _format_empty_batches_message(args: argparse.Namespace) -> str:
+    led_mapped = len(LED_SLOTS_INFO)
+    led_verified = sum(1 for info in LED_SLOTS_INFO.values() if info.status == "verified")
+    only_inferred = bool(getattr(args, "only_inferred", False))
+    group_name = (args.group or "uncertain").strip().lower() if args.slots is None else None
+    if led_verified == led_mapped and (only_inferred or group_name in ("uncertain", "inferred")):
+        return (
+            f"All {led_verified}/{led_mapped} mapped LED slots are hardware-verified. "
+            "No matching LED slots to probe (try --group numpad or --group macros to test LEDs)."
+        )
+    return "No matching LED slots to probe."
+
+
 def cmd_probe(dev: C989MDevice | None, args: argparse.Namespace) -> int:
     """Execute a `probe` CLI subcommand."""
     action = args.probe_cmd
@@ -757,7 +781,7 @@ def cmd_probe(dev: C989MDevice | None, args: argparse.Namespace) -> int:
             only_inferred=bool(args.only_inferred),
         )
         if not batches:
-            print("No matching LED slots to probe.")
+            print(_format_empty_batches_message(args))
             return 0
         total_keys = sum(len(b.entries) for b in batches)
         source_desc = (
@@ -785,7 +809,7 @@ def cmd_probe(dev: C989MDevice | None, args: argparse.Namespace) -> int:
             only_inferred=bool(getattr(args, "only_inferred", False)),
         )
         if not batches:
-            print("No matching LED slots to probe.")
+            print(_format_empty_batches_message(args))
             return 0
         if not (1 <= args.batch <= len(batches)):
             raise ValueError(

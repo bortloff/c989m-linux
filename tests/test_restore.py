@@ -244,6 +244,15 @@ class TestDiscoveryAndDiff(unittest.TestCase):
         self.assertTrue(wheel_diff.changed)
         self.assertTrue(any("slot 1:" in d and "#ffffff" in d for d in wheel_diff.details))
 
+        wheel_hscroll_backlight = bytearray(wheel_tgt)
+        wheel_hscroll_backlight[8:12] = bytes([4, 0x11, 0x22, 0x33])
+        wheel_hscroll_backlight[12:16] = bytes([5, 0x44, 0x55, 0x66])
+        wheel_diff2 = diff_table_bytes("wheel", wheel_tgt, wheel_hscroll_backlight)
+        self.assertTrue(any("slot 3:" in d and "hscroll (#112233)" in d for d in wheel_diff2.details))
+        self.assertTrue(
+            any("slot 4:" in d and "backlight (#445566)" in d for d in wheel_diff2.details)
+        )
+
         light_tgt = (BACKUPS_DIR / "lighting_0x12.bin").read_bytes()
         light_diff = diff_table_bytes("lighting", blank_dev.read_table(0x12), light_tgt)
         self.assertTrue(light_diff.changed)

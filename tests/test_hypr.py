@@ -145,6 +145,7 @@ class TestHyprlandLuaIntegration(unittest.TestCase):
         valid_paths, valid_events = _parse_hl_meta_symbols(HL_META_FILE.read_text(encoding="utf-8"))
         self.assertIn("hl.bind", valid_paths)
         self.assertIn("hl.define_submap", valid_paths)
+        self.assertIn("hl.window_rule", valid_paths)
         self.assertIn("hl.dsp.submap", valid_paths)
         self.assertIn("keybinds.submap", valid_events)
 
@@ -176,7 +177,11 @@ class TestHyprlandLuaIntegration(unittest.TestCase):
         harness = r"""
 local lua_path = arg[1]
 
-local function run_scenario(with_hlde)
+local function run_scenario(with_hlde, opts)
+    opts = opts or {}
+    local provide_window_rule = opts.provide_window_rule ~= false
+    local disable_float_gui = opts.disable_float_gui == true
+
     if with_hlde then
         _G.HLDE = {
             apps = {
@@ -202,6 +207,7 @@ local function run_scenario(with_hlde)
     local exec_cmds = {}
     local dispatches = {}
     local notifications = {}
+    local window_rules = {}
 
     local function make_dsp(tag)
         return function(...)
@@ -211,9 +217,9 @@ local function run_scenario(with_hlde)
 
     local unbinds = {}
     _G.hl = {
-        bind = function(keys, action, opts)
+        bind = function(keys, action, bind_opts)
             local target = active_submap_def and submap_binds[active_submap_def] or global_binds
-            target[keys] = { action = action, opts = opts or {} }
+            target[keys] = { action = action, opts = bind_opts or {} }
             return {}
         end,
         unbind = function(key)
@@ -239,6 +245,14 @@ local function run_scenario(with_hlde)
             table.insert(events[ev], cb)
             return { remove = function() end, is_active = function() return true end }
         end,
+        window_rule = provide_window_rule and function(spec)
+            table.insert(window_rules, spec)
+            local enabled = spec.enabled ~= false
+            return {
+                is_enabled = function() return enabled end,
+                set_enabled = function(_, v) enabled = v end,
+            }
+        end or nil,
         dsp = {
             exec_cmd = make_dsp("exec_cmd"),
             submap = make_dsp("submap"),
@@ -256,20 +270,54 @@ local function run_scenario(with_hlde)
             },
         },
         notification = {
-            create = function(opts)
-                assert(type(opts.text) == "string" and #opts.text > 0)
-                assert(type(opts.timeout) == "number")
-                table.insert(notifications, opts)
+            create = function(nopts)
+                assert(type(nopts.text) == "string" and #nopts.text > 0)
+                assert(type(nopts.timeout) == "number")
+                table.insert(notifications, nopts)
                 return {}
             end,
         },
     }
 
-    local mod = assert(dofile(lua_path))
+    local mod
+    if disable_float_gui then
+        local f = assert(io.open(lua_path, "r"))
+        local src = f:read("*a")
+        f:close()
+        local patched, count = src:gsub("float_gui%s*=%s*true", "float_gui = false", 1)
+        assert(count == 1, "Expected float_gui = true in c989m.lua")
+        mod = assert(load(patched, "@" .. lua_path))()
+    else
+        mod = assert(dofile(lua_path))
+    end
     assert(type(mod) == "table")
     assert(mod.config.sync_matugen_on_start == false)
     assert(events["hyprland.start"] == nil, "hyprland.start should not subscribe by default")
     assert(mod.hook_script and mod.hook_script:find("c989m%-hook%.sh$"), "hook_script auto-detected")
+
+    -- Verify float_gui config and registered window rule
+    assert(type(mod.config.gui_size) == "table", "Expected config.gui_size table")
+    assert(mod.config.gui_size[1] == 1280 and mod.config.gui_size[2] == 800, "Expected default gui_size {1280, 800}")
+    if disable_float_gui then
+        assert(mod.config.float_gui == false, "Expected float_gui = false")
+        assert(#window_rules == 0, "Expected no window rule when float_gui = false")
+        assert(mod.gui_window_rule == nil)
+    elseif provide_window_rule then
+        assert(mod.config.float_gui == true, "Expected float_gui = true by default")
+        assert(#window_rules == 1, "Expected exactly 1 registered window rule, got " .. tostring(#window_rules))
+        local wr = window_rules[1]
+        assert(wr.name == "c989m-gui-float", "Unexpected window rule name: " .. tostring(wr.name))
+        assert(type(wr.match) == "table" and wr.match.class == "^(c989m-gui|Cloud Nine C989M)$",
+            "Unexpected window rule class matcher: " .. tostring(wr.match and wr.match.class))
+        assert(wr.float == true, "Expected float = true")
+        assert(wr.size == "1280 800", "Expected size = '1280 800', got " .. tostring(wr.size))
+        assert(wr.center == true, "Expected center = true")
+        assert(mod.gui_window_rule ~= nil, "Expected gui_window_rule handle returned")
+    else
+        assert(mod.config.float_gui == true)
+        assert(#window_rules == 0)
+        assert(mod.gui_window_rule == nil, "Expected nil gui_window_rule when hl.window_rule is absent")
+    end
 
     -- Verify F13..F20 global binds via XKB keycodes code:191..code:198
     assert(unbinds[1] == "XF86AudioMicMute", "Expected XF86AudioMicMute unbind for F20/code:198")
@@ -317,6 +365,8 @@ end
 
 run_scenario(true)
 run_scenario(false)
+run_scenario(true, { provide_window_rule = false })
+run_scenario(true, { disable_float_gui = true })
 print("LUA_HARNESS_OK")
 """
         with tempfile.TemporaryDirectory() as td:

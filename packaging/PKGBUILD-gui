@@ -1,0 +1,75 @@
+# Maintainer: Cloud Nine C989M Linux Contributors
+#
+# Local checkout build (from the repository root):
+#   cd packaging && makepkg -p PKGBUILD-gui -si
+#
+# Or build from any directory by pointing to the checkout:
+#   C989M_SRC_DIR=/path/to/c989m-linux makepkg -p PKGBUILD-gui -si
+
+pkgname=c989m-gui
+pkgver=0.2.0
+pkgrel=1
+pkgdesc="Native Rust + egui desktop configurator for the Cloud Nine C989M (ErgoFS) keyboard"
+arch=('x86_64' 'aarch64')
+license=('MIT')
+depends=(
+    'hidapi'
+    'libxkbcommon'
+    'wayland'
+)
+makedepends=(
+    'cargo'
+)
+optdepends=(
+    'xdg-desktop-portal: native file dialogs over D-Bus'
+    'c989m-linux: CLI controller, udev rules, and declarative profile tools'
+    'udev-hid-bpf: attach HID-BPF descriptor patch for F13-F24'
+)
+source=()
+sha256sums=()
+
+prepare() {
+    local _repo_root="${C989M_SRC_DIR:-$(cd "${startdir}/.." && pwd)}"
+    if [[ ! -f "${_repo_root}/rust/Cargo.toml" ]]; then
+        error "Cannot locate c989m-linux Rust workspace at '${_repo_root}' (set C989M_SRC_DIR)"
+        return 1
+    fi
+
+    rm -rf "${srcdir}/${pkgname}-${pkgver}"
+    mkdir -p "${srcdir}/${pkgname}-${pkgver}"
+
+    # Stage a clean copy of the local checkout into $srcdir without build/VCS artifacts
+    tar -C "${_repo_root}" \
+        --exclude='.git' \
+        --exclude='__pycache__' \
+        --exclude='*.pyc' \
+        --exclude='dist' \
+        --exclude='build' \
+        --exclude='*.egg-info' \
+        --exclude='rust/target' \
+        --exclude='packaging/src' \
+        --exclude='packaging/pkg' \
+        --exclude='packaging/*.pkg.tar.*' \
+        -cf - . | tar -C "${srcdir}/${pkgname}-${pkgver}" -xf -
+}
+
+build() {
+    cd "${srcdir}/${pkgname}-${pkgver}/rust"
+    cargo build --release --locked -p c989m-gui
+}
+
+check() {
+    cd "${srcdir}/${pkgname}-${pkgver}/rust"
+    cargo test --workspace --locked
+}
+
+package() {
+    cd "${srcdir}/${pkgname}-${pkgver}"
+
+    install -Dm755 rust/target/release/c989m-gui \
+        "$pkgdir/usr/bin/c989m-gui"
+    install -Dm644 rust/assets/c989m.desktop \
+        "$pkgdir/usr/share/applications/c989m.desktop"
+    install -Dm644 LICENSE \
+        "$pkgdir/usr/share/licenses/${pkgname}/LICENSE"
+}

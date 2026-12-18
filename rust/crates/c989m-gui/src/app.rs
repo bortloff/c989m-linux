@@ -1,0 +1,946 @@
+//! `eframe::App` shell: 52 px top header bar, 56 px geometric vector nav rail,
+//! animated busy progress strip, floating toast stack, keyboard shortcuts,
+//! action/effect dispatcher, and deterministic `--screenshot-dir` capture driver.
+
+use std::fs::{self, File};
+use std::io::BufWriter;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use c989m_core::{CheckStatus, HostDiagnostics, KeySlot, ProbeGroup, WheelSlotIndex};
+use egui::{
+    Align, Align2, Color32, CornerRadius, Frame, Key, Layout, Margin, Order, RichText, Sense,
+    Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
+};
+
+use crate::state::{
+    self, AppEffect, AppState, BusyProgress, ConnectionMode, KeyLayer, NavTab, Toast, ToastTone,
+    UiAction,
+};
+use crate::theme::{self, IconKind};
+use crate::views;
+use crate::widgets::chrome::{self, BadgeTone, PillStyle};
+use crate::worker::{HidWorker, WorkerCmd};
+
+/// Launch configuration parsed from CLI flags in `main.rs`.
+#[derive(Debug, Clone, Default)]
+pub struct AppLaunchConfig {
+    /// Skip live USB probe and start directly in offline Demo Mode.
+    pub demo_mode: bool,
+    /// Deterministic headless/demo screenshot output directory (implies Demo Mode).
+    pub screenshot_dir: Option<PathBuf>,
+}
+
+/// Top-level native `eframe` application shell for Cloud Nine C989M.
+pub struct C989mApp {
+    state: AppState,
+    worker: HidWorker,
+    screenshot: Option<ScreenshotDriver>,
+}
+
+impl C989mApp {
+    /// Initialize theme, state, background HID worker, and optional screenshot driver.
+    pub fn new(cc: &eframe::CreationContext<'_>, config: AppLaunchConfig) -> Self {
+        theme::apply_theme(&cc.egui_ctx);
+
+        let worker = HidWorker::spawn(cc.egui_ctx.clone());
+        let is_screenshot = config.screenshot_dir.is_some();
+        let start_demo = config.demo_mode || is_screenshot;
+
+        let mut state = if start_demo {
+            AppState::new_demo()
+        } else {
+            AppState::new_connecting()
+        };
+
+        // Load persisted GUI preferences unless running in deterministic screenshot capture mode.
+        if !is_screenshot && let Some(prefs_path) = state::default_prefs_path() {
+            state.load_prefs_from(prefs_path);
+        }
+
+        // Load saved local profiles from ~/.config/c989m/profiles/ on startup.
+        let _ = state.reduce(UiAction::RefreshProfiles);
+
+        // Always run read-only Linux diagnostics off the UI thread.
+        worker.send(WorkerCmd::RunDiagnostics);
+
+        if is_screenshot {
+            state.active_tab = NavTab::Profiles;
+        } else if start_demo {
+            worker.send(WorkerCmd::SwitchToDemo);
+        } else {
+            worker.send(WorkerCmd::ConnectLive);
+        }
+
+        let screenshot = config.screenshot_dir.map(ScreenshotDriver::new);
+
+        Self {
+            state,
+            worker,
+            screenshot,
+        }
+    }
+
+    fn execute_effects(&self, ctx: &egui::Context, effects: Vec<AppEffect>) {
+        for effect in effects {
+            match effect {
+                AppEffect::Worker(cmd) => self.worker.send(cmd),
+                AppEffect::OpenImportProfileDialog => self.worker.spawn_import_profile_dialog(),
+                AppEffect::OpenExportProfileDialog {
+                    format,
+                    default_name,
+                } => self
+                    .worker
+                    .spawn_export_profile_dialog(format, default_name),
+                AppEffect::OpenBackupDirDialog => self.worker.spawn_backup_dir_dialog(),
+                AppEffect::OpenRestoreSourceDialog => self.worker.spawn_restore_source_dialog(),
+                AppEffect::CopyToClipboard(text) => ctx.copy_text(text),
+            }
+        }
+    }
+
+    fn dispatch_actions(&mut self, ctx: &egui::Context, actions: Vec<UiAction>) {
+        for action in actions {
+            let effects = self.state.reduce(action);
+            self.execute_effects(ctx, effects);
+        }
+    }
+
+    fn drain_worker_events(&mut self, ctx: &egui::Context) {
+        let events = self.worker.drain_events();
+        for ev in events {
+            let effects = self.state.apply_worker_event(ev);
+            self.execute_effects(ctx, effects);
+        }
+    }
+
+    fn handle_shortcuts(&self, ctx: &egui::Context, actions: &mut Vec<UiAction>) {
+        let wants_kb = ctx.wants_keyboard_input();
+
+        let (pressed_undo, pressed_esc) = ctx.input(|i| {
+            let undo =
+                !wants_kb && i.modifiers.command && !i.modifiers.shift && i.key_pressed(Key::Z);
+            let esc = i.key_pressed(Key::Escape);
+            (undo, esc)
+        });
+
+        if pressed_undo && self.state.can_undo() && !self.state.is_busy() {
+            actions.push(UiAction::Undo);
+        }
+
+        if pressed_esc {
+            if self.state.show_apply_modal {
+                actions.push(UiAction::CloseApplyModal);
+            } else if self.state.show_setup_modal {
+                actions.push(UiAction::CloseSetupModal);
+            } else if self.state.pending_restore_preview.is_some() {
+                actions.push(UiAction::CancelRestorePreview);
+            }
+        }
+    }
+
+    fn show_top_header(&self, ctx: &egui::Context, actions: &mut Vec<UiAction>) {
+        let frame = Frame::NONE
+            .fill(theme::BG_PANEL)
+            .inner_margin(Margin::symmetric(14, 0));
+
+        egui::TopBottomPanel::top("top_header_bar")
+            .exact_height(52.0)
+            .frame(frame)
+            .show_separator_line(false)
+            .show(ctx, |ui| {
+                let panel_rect = ui.max_rect();
+                let header_w = panel_rect.width();
+                let compact = header_w < 1080.0;
+                let ultra_compact = header_w < 880.0;
+
+                ui.painter().line_segment(
+                    [panel_rect.left_bottom(), panel_rect.right_bottom()],
+                    Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+                );
+
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = if compact { 6.0 } else { 10.0 };
+
+                    // Brand mark + application title
+                    theme::inline_icon(ui, IconKind::Brand, 26.0, theme::ACCENT_CYAN);
+                    let title = if ultra_compact {
+                        "C989M"
+                    } else {
+                        "Cloud Nine C989M"
+                    };
+                    ui.label(
+                        RichText::new(title)
+                            .font(theme::font_semibold(15.5))
+                            .color(theme::TEXT_PRIMARY),
+                    );
+
+                    // Top / Fn segmented toggle on Profiles & Layout tabs
+                    if matches!(self.state.active_tab, NavTab::Profiles | NavTab::Layout) {
+                        ui.add_space(if compact { 2.0 } else { 6.0 });
+                        let top_label = if compact {
+                            "Top"
+                        } else {
+                            KeyLayer::Top.label()
+                        };
+                        let fn_label = if compact { "Fn" } else { KeyLayer::Fn.label() };
+                        if let Some(layer) = chrome::segmented_toggle(
+                            ui,
+                            self.state.active_layer,
+                            &[
+                                (KeyLayer::Top, top_label, theme::ACCENT_CYAN),
+                                (KeyLayer::Fn, fn_label, theme::ACCENT_MAGENTA),
+                            ],
+                        ) {
+                            actions.push(UiAction::SelectLayer(layer));
+                        }
+                    }
+
+                    // Right-aligned hardware status & mutation actions
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        self.show_top_header_actions(ui, compact, ultra_compact, actions);
+                    });
+                });
+            });
+    }
+
+    fn show_top_header_actions(
+        &self,
+        ui: &mut Ui,
+        compact: bool,
+        ultra_compact: bool,
+        actions: &mut Vec<UiAction>,
+    ) {
+        ui.spacing_mut().item_spacing.x = if compact { 6.0 } else { 8.0 };
+
+        let has_changes = self.state.cached_diff.has_changes();
+        let is_busy = self.state.is_busy();
+
+        // Primary Apply / Review & Apply CTA
+        let apply_label = primary_apply_label(&self.state, compact);
+        let apply_tooltip = if self.state.skip_apply_confirm {
+            "Flash only changed tables directly (Review & Apply dialog skipped; re-enable in System)"
+        } else {
+            "Review per-table diffs and flash only changed tables"
+        };
+        if chrome::pill_icon_button(
+            ui,
+            IconKind::Flash,
+            apply_label,
+            PillStyle::PrimaryMagenta,
+            has_changes && !is_busy,
+        )
+        .on_hover_text(apply_tooltip)
+        .clicked()
+        {
+            actions.push(primary_apply_action(&self.state));
+        }
+
+        // Discard staged edits
+        if chrome::pill_button(
+            ui,
+            "Discard",
+            PillStyle::Ghost,
+            false,
+            has_changes && !is_busy,
+        )
+        .on_hover_text("Revert all staged edits back to device state")
+        .clicked()
+        {
+            actions.push(UiAction::DiscardChanges);
+        }
+
+        // Undo (Ctrl+Z)
+        if chrome::pill_icon_button(
+            ui,
+            IconKind::Undo,
+            "Undo",
+            PillStyle::Secondary,
+            self.state.can_undo() && !is_busy,
+        )
+        .on_hover_text("Undo last edit (Ctrl+Z)")
+        .clicked()
+        {
+            actions.push(UiAction::Undo);
+        }
+
+        // Pending diff magenta badge
+        if has_changes {
+            let count = self.state.cached_diff.changed_count();
+            let label = if compact {
+                format!("Pending: {count}")
+            } else {
+                let suffix = if count == 1 { "" } else { "s" };
+                format!("Pending: {count} table{suffix}")
+            };
+            if chrome::status_badge(ui, &label, BadgeTone::Magenta, true)
+                .on_hover_text("Click to review staged changes")
+                .clicked()
+            {
+                actions.push(UiAction::OpenApplyModal);
+            }
+        }
+
+        // Clickable Hardware Status Pill -> opens Setup Modal
+        let (status_label, status_tone) = hardware_status_pill(
+            self.state.connection,
+            self.state.diagnostics.as_ref(),
+            ultra_compact,
+        );
+        let tooltip = self.state.connection_detail.as_deref().map_or_else(
+            || "Click to open Linux Setup Checklist".to_owned(),
+            |detail| format!("{detail}\nClick to open Linux Setup Checklist"),
+        );
+        if chrome::status_badge(ui, status_label, status_tone, true)
+            .on_hover_text(tooltip)
+            .clicked()
+        {
+            actions.push(UiAction::OpenSetupModal);
+        }
+    }
+
+    fn show_busy_strip(&self, ctx: &egui::Context) {
+        let Some(busy) = &self.state.busy else {
+            return;
+        };
+
+        ctx.request_repaint();
+
+        let frame = Frame::NONE
+            .fill(theme::BG_CANVAS)
+            .inner_margin(Margin::symmetric(14, 0));
+
+        egui::TopBottomPanel::top("busy_progress_strip")
+            .exact_height(24.0)
+            .frame(frame)
+            .show_separator_line(false)
+            .show(ctx, |ui| {
+                show_busy_progress_bar(ui, ctx.input(|i| i.time), busy);
+            });
+    }
+
+    fn show_nav_rail(&self, ctx: &egui::Context, actions: &mut Vec<UiAction>) {
+        let frame = Frame::NONE
+            .fill(theme::BG_PANEL)
+            .inner_margin(Margin::symmetric(6, 10));
+
+        egui::SidePanel::left("nav_rail")
+            .exact_width(56.0)
+            .resizable(false)
+            .frame(frame)
+            .show_separator_line(false)
+            .show(ctx, |ui| {
+                let panel_rect = ui.max_rect();
+                ui.painter().line_segment(
+                    [panel_rect.right_top(), panel_rect.right_bottom()],
+                    Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+                );
+
+                ui.vertical_centered(|ui| {
+                    ui.spacing_mut().item_spacing.y = 8.0;
+
+                    for tab in NavTab::ALL {
+                        if tab == NavTab::System {
+                            continue;
+                        }
+                        if chrome::nav_rail_button(
+                            ui,
+                            nav_tab_icon(tab),
+                            tab.label(),
+                            self.state.active_tab == tab,
+                        )
+                        .clicked()
+                        {
+                            actions.push(UiAction::SelectTab(tab));
+                        }
+                    }
+                });
+
+                // Anchor System tab cleanly at bottom of the rail
+                ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.y = 8.0;
+                    if chrome::nav_rail_button(
+                        ui,
+                        nav_tab_icon(NavTab::System),
+                        NavTab::System.label(),
+                        self.state.active_tab == NavTab::System,
+                    )
+                    .clicked()
+                    {
+                        actions.push(UiAction::SelectTab(NavTab::System));
+                    }
+
+                    let (div_rect, _) = ui.allocate_exact_size(vec2(32.0, 6.0), Sense::hover());
+                    ui.painter().line_segment(
+                        [
+                            pos2(div_rect.left(), div_rect.center().y),
+                            pos2(div_rect.right(), div_rect.center().y),
+                        ],
+                        Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+                    );
+                });
+            });
+    }
+
+    fn show_toasts(&self, ctx: &egui::Context, actions: &mut Vec<UiAction>) {
+        if self.state.toasts.is_empty() {
+            return;
+        }
+
+        egui::Area::new(egui::Id::new("floating_toast_stack"))
+            .order(Order::Foreground)
+            .anchor(Align2::RIGHT_TOP, vec2(-16.0, 64.0))
+            .show(ctx, |ui| {
+                ui.set_max_width(340.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 8.0;
+                    for (idx, toast) in self.state.toasts.iter().enumerate() {
+                        if show_toast_card(ui, toast) {
+                            actions.push(UiAction::DismissToast(idx));
+                        }
+                    }
+                });
+            });
+    }
+}
+
+impl eframe::App for C989mApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.drain_worker_events(ctx);
+
+        if let Some(driver) = &mut self.screenshot {
+            driver.before_frame(ctx, &mut self.state);
+        }
+
+        if self.state.prune_expired_toasts(Instant::now()) {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+
+        let mut actions = Vec::new();
+        self.handle_shortcuts(ctx, &mut actions);
+        self.show_top_header(ctx, &mut actions);
+        self.show_busy_strip(ctx);
+        self.show_nav_rail(ctx, &mut actions);
+
+        let central_frame = Frame::NONE
+            .fill(theme::BG_CANVAS)
+            .inner_margin(Margin::same(14));
+
+        egui::CentralPanel::default()
+            .frame(central_frame)
+            .show(ctx, |ui| {
+                actions.extend(views::show_active_view(ui, &self.state));
+            });
+
+        actions.extend(views::show_modals(ctx, &self.state));
+        self.show_toasts(ctx, &mut actions);
+
+        self.dispatch_actions(ctx, actions);
+
+        if let Some(driver) = &mut self.screenshot {
+            driver.after_frame(ctx);
+        }
+    }
+}
+
+/// Primary top-bar CTA label reflecting `skip_apply_confirm` and compact header width.
+pub(crate) const fn primary_apply_label(state: &AppState, compact: bool) -> &'static str {
+    if compact {
+        "Apply"
+    } else if state.skip_apply_confirm {
+        "Apply Changes"
+    } else {
+        "Review & Apply"
+    }
+}
+
+/// Primary top-bar CTA action: either open Review & Apply modal or flash directly when `skip_apply_confirm` is enabled.
+pub(crate) const fn primary_apply_action(state: &AppState) -> UiAction {
+    if state.skip_apply_confirm {
+        UiAction::ApplyStagedChanges {
+            verify_readback: state.verify_readback,
+        }
+    } else {
+        UiAction::OpenApplyModal
+    }
+}
+
+const fn nav_tab_icon(tab: NavTab) -> IconKind {
+    match tab {
+        NavTab::Profiles => IconKind::Profiles,
+        NavTab::Layout => IconKind::Layout,
+        NavTab::Lighting => IconKind::Lighting,
+        NavTab::Wheel => IconKind::Wheel,
+        NavTab::Probe => IconKind::Probe,
+        NavTab::System => IconKind::System,
+    }
+}
+
+fn hardware_status_pill(
+    mode: ConnectionMode,
+    diagnostics: Option<&HostDiagnostics>,
+    compact: bool,
+) -> (&'static str, BadgeTone) {
+    match mode {
+        ConnectionMode::Connecting => (
+            if compact { "Sync..." } else { "Connecting..." },
+            BadgeTone::Cyan,
+        ),
+        ConnectionMode::Live => {
+            if diagnostics.is_some_and(HostDiagnostics::needs_setup) {
+                (
+                    if compact {
+                        "Attention"
+                    } else {
+                        "Live · Attention"
+                    },
+                    BadgeTone::Warn,
+                )
+            } else {
+                (if compact { "Live" } else { "Live · Ready" }, BadgeTone::Ok)
+            }
+        }
+        ConnectionMode::Demo => {
+            let permission_issue = diagnostics.is_some_and(|d| {
+                d.usb_present == CheckStatus::Ok && d.hidraw_access == CheckStatus::Error
+            });
+            if permission_issue {
+                (
+                    if compact {
+                        "Attention"
+                    } else {
+                        "Demo · Attention"
+                    },
+                    BadgeTone::Warn,
+                )
+            } else {
+                (if compact { "Demo" } else { "Demo Mode" }, BadgeTone::Cyan)
+            }
+        }
+        ConnectionMode::Disconnected => (
+            if compact { "Offline" } else { "Disconnected" },
+            BadgeTone::Error,
+        ),
+    }
+}
+
+fn show_busy_progress_bar(ui: &mut Ui, time_secs: f64, busy: &BusyProgress) {
+    let rect = ui.max_rect();
+    ui.painter().line_segment(
+        [rect.left_bottom(), rect.right_bottom()],
+        Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+    );
+
+    let frac = if busy.total == 0 {
+        0.0_f32
+    } else {
+        (busy.step as f32 / busy.total as f32).clamp(0.0, 1.0)
+    };
+
+    // Thin animated progress track along the bottom edge of the strip
+    let track_h = 3.0_f32;
+    let track = egui::Rect::from_min_max(
+        pos2(rect.left(), rect.bottom() - track_h),
+        pos2(rect.right(), rect.bottom()),
+    );
+    ui.painter()
+        .rect_filled(track, CornerRadius::ZERO, theme::BG_ELEVATED);
+
+    if busy.step > 0 && busy.total > 0 {
+        let fill_w = track.width() * frac;
+        let fill_rect = egui::Rect::from_min_size(track.min, vec2(fill_w, track_h));
+        ui.painter()
+            .rect_filled(fill_rect, CornerRadius::ZERO, theme::ACCENT_CYAN);
+    } else {
+        // Indeterminate animated sweep bar
+        let sweep_w = (track.width() * 0.24).max(60.0);
+        let phase = ((time_secs * 0.85) % 1.0) as f32;
+        let start_x = track.left() + phase * (track.width() + sweep_w) - sweep_w;
+        let clamped_min = start_x.max(track.left());
+        let clamped_max = (start_x + sweep_w).min(track.right());
+        if clamped_max > clamped_min {
+            let sweep_rect = egui::Rect::from_min_max(
+                pos2(clamped_min, track.top()),
+                pos2(clamped_max, track.bottom()),
+            );
+            ui.painter()
+                .rect_filled(sweep_rect, CornerRadius::ZERO, theme::ACCENT_MAGENTA);
+        }
+    }
+
+    ui.horizontal_centered(|ui| {
+        ui.label(
+            RichText::new(&busy.label)
+                .font(theme::font_semibold(11.5))
+                .color(theme::ACCENT_CYAN),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let counter = if busy.total > 0 {
+                format!("{} / {}", busy.step, busy.total)
+            } else {
+                "Working...".to_owned()
+            };
+            ui.label(
+                RichText::new(counter)
+                    .font(theme::font_mono(11.0))
+                    .color(theme::TEXT_SECONDARY),
+            );
+        });
+    });
+}
+
+fn show_toast_card(ui: &mut Ui, toast: &Toast) -> bool {
+    let (accent, icon) = match toast.tone {
+        ToastTone::Info => (theme::ACCENT_CYAN, IconKind::Flash),
+        ToastTone::Success => (theme::STATUS_OK, IconKind::Check),
+        ToastTone::Warning => (theme::STATUS_WARN, IconKind::Warning),
+        ToastTone::Error => (theme::STATUS_ERR, IconKind::Error),
+    };
+
+    let mut dismissed = false;
+    let resp = Frame::NONE
+        .fill(theme::BG_ELEVATED)
+        .stroke(Stroke::new(1.0_f32, theme::with_alpha(accent, 150)))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin {
+            left: 14,
+            right: 10,
+            top: 8,
+            bottom: 8,
+        })
+        .show(ui, |ui| {
+            ui.set_min_width(260.0);
+            ui.set_max_width(330.0);
+
+            ui.horizontal(|ui| {
+                theme::inline_icon(ui, icon, 16.0, accent);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.label(
+                        RichText::new(&toast.title)
+                            .font(theme::font_semibold(12.5))
+                            .color(theme::TEXT_PRIMARY),
+                    );
+                    if let Some(detail) = &toast.detail {
+                        ui.label(
+                            RichText::new(detail)
+                                .font(theme::font_regular(11.5))
+                                .color(theme::TEXT_SECONDARY),
+                        );
+                    }
+                });
+                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                    let close = ui.add(
+                        egui::Button::new(
+                            RichText::new("x")
+                                .font(theme::font_mono(11.0))
+                                .color(theme::TEXT_MUTED),
+                        )
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::NONE)
+                        .min_size(Vec2::splat(20.0)),
+                    );
+                    if close.clicked() {
+                        dismissed = true;
+                    }
+                });
+            });
+        });
+
+    // Paint crisp 3 px semantic left bar inside the toast card
+    let card_rect = resp.response.rect;
+    let bar = egui::Rect::from_min_max(
+        pos2(card_rect.left() + 1.0, card_rect.top() + 3.0),
+        pos2(card_rect.left() + 4.0, card_rect.bottom() - 3.0),
+    );
+    ui.painter().rect(
+        bar,
+        CornerRadius::same(2),
+        accent,
+        Stroke::NONE,
+        StrokeKind::Inside,
+    );
+
+    dismissed
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic `--screenshot-dir` Capture Driver (8 PNG states)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScreenshotStep {
+    Profiles,
+    Layout,
+    Lighting,
+    Wheel,
+    Probe,
+    System,
+    ApplyModal,
+    SetupModal,
+}
+
+impl ScreenshotStep {
+    const ALL: [Self; 8] = [
+        Self::Profiles,
+        Self::Layout,
+        Self::Lighting,
+        Self::Wheel,
+        Self::Probe,
+        Self::System,
+        Self::ApplyModal,
+        Self::SetupModal,
+    ];
+
+    const fn slug(self) -> &'static str {
+        match self {
+            Self::Profiles => NavTab::Profiles.slug(),
+            Self::Layout => NavTab::Layout.slug(),
+            Self::Lighting => NavTab::Lighting.slug(),
+            Self::Wheel => NavTab::Wheel.slug(),
+            Self::Probe => NavTab::Probe.slug(),
+            Self::System => NavTab::System.slug(),
+            Self::ApplyModal => "apply_modal",
+            Self::SetupModal => "setup_modal",
+        }
+    }
+
+    fn apply_state(self, state: &mut AppState) {
+        state.toasts.clear();
+        state.busy = None;
+        state.pending_restore_preview = None;
+        state.skip_apply_confirm = false;
+
+        match self {
+            Self::Profiles => {
+                state.reset_to_clean_demo();
+                state.active_tab = NavTab::Profiles;
+                state.active_layer = KeyLayer::Top;
+                state.show_apply_modal = false;
+                state.show_setup_modal = false;
+            }
+            Self::Layout => {
+                state.reset_to_clean_demo();
+                state.active_tab = NavTab::Layout;
+                state.active_layer = KeyLayer::Top;
+                state.selected_key_slot = KeySlot::new(17).ok();
+                state.show_apply_modal = false;
+                state.show_setup_modal = false;
+            }
+            Self::Lighting => {
+                state.stage_screenshot_lighting();
+                state.active_tab = NavTab::Lighting;
+                state.show_apply_modal = false;
+                state.show_setup_modal = false;
+            }
+            Self::Wheel => {
+                state.reset_to_clean_demo();
+                state.active_tab = NavTab::Wheel;
+                state.selected_wheel_slot = WheelSlotIndex::default();
+                state.show_apply_modal = false;
+                state.show_setup_modal = false;
+            }
+            Self::Probe => {
+                state.reset_to_clean_demo();
+                state.active_tab = NavTab::Probe;
+                state.probe_group = ProbeGroup::Numpad;
+                state.probe_batch_index = 0;
+                state.show_apply_modal = false;
+                state.show_setup_modal = false;
+            }
+            Self::System => {
+                state.reset_to_clean_demo();
+                state.active_tab = NavTab::System;
+                state.show_apply_modal = false;
+                state.show_setup_modal = false;
+            }
+            Self::ApplyModal => {
+                state.stage_screenshot_apply_modal();
+                state.active_tab = NavTab::Layout;
+                state.active_layer = KeyLayer::Top;
+                state.show_apply_modal = true;
+                state.show_setup_modal = false;
+            }
+            Self::SetupModal => {
+                state.reset_to_clean_demo();
+                state.active_tab = NavTab::Layout;
+                state.show_apply_modal = false;
+                state.show_setup_modal = true;
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScreenshotPhase {
+    Prepare,
+    Settle(u8),
+    WaitingForImage,
+    Done,
+}
+
+struct ScreenshotDriver {
+    dir: PathBuf,
+    step_index: usize,
+    phase: ScreenshotPhase,
+}
+
+impl ScreenshotDriver {
+    const SETTLE_FRAMES: u8 = 3;
+
+    const fn new(dir: PathBuf) -> Self {
+        Self {
+            dir,
+            step_index: 0,
+            phase: ScreenshotPhase::Prepare,
+        }
+    }
+
+    fn before_frame(&mut self, ctx: &egui::Context, state: &mut AppState) {
+        match self.phase {
+            ScreenshotPhase::Prepare => {
+                if let Some(&step) = ScreenshotStep::ALL.get(self.step_index) {
+                    step.apply_state(state);
+                    self.phase = ScreenshotPhase::Settle(Self::SETTLE_FRAMES);
+                    ctx.request_repaint();
+                } else {
+                    self.phase = ScreenshotPhase::Done;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+            ScreenshotPhase::Settle(_) => {
+                ctx.request_repaint();
+            }
+            ScreenshotPhase::WaitingForImage => {
+                let captured = ctx.input(|i| {
+                    i.events.iter().find_map(|ev| match ev {
+                        egui::Event::Screenshot { image, .. } => Some(std::sync::Arc::clone(image)),
+                        _ => None,
+                    })
+                });
+                if let Some(image) = captured {
+                    if let Some(&step) = ScreenshotStep::ALL.get(self.step_index) {
+                        let out_path = self.dir.join(format!("{}.png", step.slug()));
+                        if let Err(err) = save_color_image_png(&out_path, &image) {
+                            eprintln!("screenshot save failed ({}): {err}", out_path.display());
+                        }
+                    }
+                    self.step_index += 1;
+                    if self.step_index < ScreenshotStep::ALL.len() {
+                        self.phase = ScreenshotPhase::Prepare;
+                    } else {
+                        self.phase = ScreenshotPhase::Done;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                }
+                ctx.request_repaint();
+            }
+            ScreenshotPhase::Done => {}
+        }
+    }
+
+    fn after_frame(&mut self, ctx: &egui::Context) {
+        if let ScreenshotPhase::Settle(rem) = self.phase {
+            if rem <= 1 {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+                self.phase = ScreenshotPhase::WaitingForImage;
+            } else {
+                self.phase = ScreenshotPhase::Settle(rem - 1);
+            }
+            ctx.request_repaint();
+        }
+    }
+}
+
+fn save_color_image_png(path: &Path, image: &egui::ColorImage) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+    }
+
+    let width = u32::try_from(image.size[0]).map_err(|err| err.to_string())?;
+    let height = u32::try_from(image.size[1]).map_err(|err| err.to_string())?;
+
+    let file = File::create(path).map_err(|err| err.to_string())?;
+    let writer = BufWriter::new(file);
+    let mut encoder = png::Encoder::new(writer, width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+
+    let mut png_writer = encoder.write_header().map_err(|err| err.to_string())?;
+    let mut rgba = Vec::with_capacity(image.pixels.len() * 4);
+    for px in &image.pixels {
+        rgba.extend_from_slice(&px.to_srgba_unmultiplied());
+    }
+    png_writer
+        .write_image_data(&rgba)
+        .map_err(|err| err.to_string())?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use c989m_core::{KeyBinding, KeySlot};
+
+    use super::*;
+    use crate::state::KeyLayer;
+
+    #[test]
+    fn primary_apply_cta_respects_skip_apply_confirm_setting() {
+        let mut state = AppState::new_demo();
+        assert!(!state.skip_apply_confirm);
+        assert!(state.verify_readback);
+
+        assert_eq!(primary_apply_label(&state, false), "Review & Apply");
+        assert_eq!(primary_apply_label(&state, true), "Apply");
+        assert!(matches!(
+            primary_apply_action(&state),
+            UiAction::OpenApplyModal
+        ));
+
+        // Stage a keymap edit so direct apply has real diff work
+        let m1 = KeySlot::new(17).unwrap();
+        let _ = state.reduce(UiAction::SetKeyBinding {
+            layer: KeyLayer::Top,
+            slot: m1,
+            binding: KeyBinding::Blank,
+        });
+        assert!(state.cached_diff.has_changes());
+
+        // Enable skip_apply_confirm and flip verify_readback to ensure it propagates
+        let _ = state.reduce(UiAction::SetSkipApplyConfirm(true));
+        let _ = state.reduce(UiAction::SetVerifyReadback(false));
+        assert_eq!(primary_apply_label(&state, false), "Apply Changes");
+        assert_eq!(primary_apply_label(&state, true), "Apply");
+
+        let action = primary_apply_action(&state);
+        assert!(matches!(
+            action,
+            UiAction::ApplyStagedChanges {
+                verify_readback: false
+            }
+        ));
+
+        let effects = state.reduce(action);
+        assert!(!state.show_apply_modal);
+        assert!(state.is_busy());
+        assert_eq!(effects.len(), 1);
+        assert!(matches!(
+            effects[0],
+            AppEffect::Worker(WorkerCmd::ApplyDiff {
+                verify_readback: false,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn screenshot_step_always_forces_skip_apply_confirm_false() {
+        let mut state = AppState::new_demo();
+        state.skip_apply_confirm = true;
+        ScreenshotStep::ApplyModal.apply_state(&mut state);
+        assert!(!state.skip_apply_confirm);
+        assert!(state.show_apply_modal);
+    }
+}

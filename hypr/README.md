@@ -81,6 +81,23 @@ Press **`F16` (`M4`)** to enter the `c989m` submap. When `config.sync_submap_rgb
 
 If you explicitly trigger `s`, `u`, or `p` inside the submap, exiting the submap preserves your chosen mode instead of overwriting it with the normal static color.
 
+## Floating Window Rule for `c989m-gui`
+
+By default, `hypr/c989m.lua` registers a Hyprland 0.57.2+ `hl.window_rule` (`c989m-gui-float`) so the native configurator (`c989m-gui`) opens as a centered floating window at its natural `1280×800` layout size instead of getting squished by tiling layouts. It matches class `^(c989m-gui|Cloud Nine C989M)$` (covering both Wayland `app_id = "c989m-gui"` and earlier builds).
+
+Configurable options in `hypr/c989m.lua`:
+
+- `config.float_gui` (default: `true`) — set to `false` if you prefer tiling `c989m-gui`.
+- `config.gui_size` (default: `{ 1280, 800 }`) — floating window width and height in pixels.
+
+**Standalone `hyprland.conf` equivalent (Hyprland 0.53+, non-Lua configs):**
+
+```ini
+windowrule = match:class ^(c989m-gui|Cloud Nine C989M)$, float on
+windowrule = match:class ^(c989m-gui|Cloud Nine C989M)$, size 1280 800
+windowrule = match:class ^(c989m-gui|Cloud Nine C989M)$, center on
+```
+
 ## HID Concurrency (`flock`) & Unplug Safety
 
 `hypr/c989m-hook.sh` wraps every `c989mctl` call launched by Hyprland:

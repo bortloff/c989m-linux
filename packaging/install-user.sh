@@ -1,27 +1,33 @@
 #!/usr/bin/env bash
-# Non-root user installer for c989mctl (Cloud Nine C989M Linux controller).
-# Creates/removes a symlink in a user bin directory and runs read-only OS integration checks.
+# Non-root user installer for c989mctl (and optionally c989m-gui) for the Cloud Nine C989M keyboard.
+# Creates/removes symlinks in user directories and runs read-only OS integration checks.
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd -P)"
 SOURCE_BIN="${REPO_ROOT}/c989mctl"
+SOURCE_GUI_BIN="${C989M_GUI_BIN:-${REPO_ROOT}/rust/target/release/c989m-gui}"
+SOURCE_DESKTOP="${REPO_ROOT}/rust/assets/c989m.desktop"
 
 PREFIX="${XDG_BIN_HOME:-$HOME/.local/bin}"
+APPLICATIONS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 DRY_RUN=0
 UNINSTALL=0
+INSTALL_GUI=0
 
 usage() {
     cat <<EOF
 Usage: $(basename "$0") [OPTIONS]
 
-Install or uninstall a non-root symlink for c989mctl into a user bin directory.
+Install or uninstall non-root user symlinks for c989mctl (and optionally c989m-gui).
 
 Options:
   --prefix DIR   Destination bin directory (default: \${XDG_BIN_HOME:-\$HOME/.local/bin})
+  --gui          Also install/uninstall c989m-gui symlink and desktop launcher
+                 (\${XDG_DATA_HOME:-\$HOME/.local/share}/applications/c989m.desktop)
   --dry-run      Show what would be changed and run diagnostics without modifying files
-  --uninstall    Remove the c989mctl symlink if it points to this repository
+  --uninstall    Remove symlinks installed by this script if they point to this repository
   -h, --help     Show this help message and exit
 EOF
 }
@@ -44,6 +50,10 @@ while [[ $# -gt 0 ]]; do
             fi
             shift
             ;;
+        --gui)
+            INSTALL_GUI=1
+            shift
+            ;;
         --dry-run)
             DRY_RUN=1
             shift
@@ -64,11 +74,17 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-# Normalize trailing slash (keep "/" intact)
+# Normalize trailing slashes (keep "/" intact)
 if [[ "$PREFIX" != "/" ]]; then
     PREFIX="${PREFIX%/}"
 fi
+if [[ "$APPLICATIONS_DIR" != "/" ]]; then
+    APPLICATIONS_DIR="${APPLICATIONS_DIR%/}"
+fi
+
 TARGET_BIN="${PREFIX}/c989mctl"
+TARGET_GUI_BIN="${PREFIX}/c989m-gui"
+TARGET_DESKTOP="${APPLICATIONS_DIR}/c989m.desktop"
 
 if [[ ! -f "$SOURCE_BIN" ]]; then
     echo "Error: expected CLI entrypoint not found at ${SOURCE_BIN}" >&2
@@ -85,6 +101,73 @@ is_same_target() {
     fi
     resolved_target="$(readlink -f "$link_path" 2>/dev/null || true)"
     [[ -n "$resolved_target" && "$resolved_target" == "$expected" ]]
+}
+
+ensure_dir() {
+    local dir="$1"
+    if [[ ! -d "$dir" ]]; then
+        if [[ "$DRY_RUN" -eq 1 ]]; then
+            echo "[dry-run] Would create directory: ${dir}"
+        else
+            mkdir -p "$dir"
+        fi
+    fi
+}
+
+install_symlink() {
+    local source_path="$1"
+    local target_path="$2"
+
+    if [[ -L "$target_path" ]]; then
+        if is_same_target "$target_path" "$source_path"; then
+            if [[ "$DRY_RUN" -eq 1 ]]; then
+                echo "[dry-run] Symlink already up to date: ${target_path} -> ${source_path}"
+            else
+                echo "Symlink already up to date: ${target_path} -> ${source_path}"
+            fi
+        else
+            if [[ "$DRY_RUN" -eq 1 ]]; then
+                echo "[dry-run] Would update symlink: ${target_path} -> ${source_path} (currently $(readlink "$target_path"))"
+            else
+                ln -sfn "$source_path" "$target_path"
+                echo "Updated symlink: ${target_path} -> ${source_path}"
+            fi
+        fi
+    elif [[ -e "$target_path" ]]; then
+        echo "Error: ${target_path} already exists and is not a symlink; refusing to overwrite." >&2
+        return 1
+    else
+        if [[ "$DRY_RUN" -eq 1 ]]; then
+            echo "[dry-run] Would create symlink: ${target_path} -> ${source_path}"
+        else
+            ln -s "$source_path" "$target_path"
+            echo "Installed symlink: ${target_path} -> ${source_path}"
+        fi
+    fi
+}
+
+uninstall_symlink() {
+    local target_path="$1"
+    local expected_source="$2"
+
+    if [[ ! -e "$target_path" && ! -L "$target_path" ]]; then
+        echo "Nothing to uninstall: ${target_path} does not exist."
+        return 0
+    fi
+    if [[ ! -L "$target_path" ]]; then
+        echo "Error: refusing to remove non-symlink file ${target_path}" >&2
+        return 1
+    fi
+    if ! is_same_target "$target_path" "$expected_source"; then
+        echo "Error: refusing to remove ${target_path} (points to '$(readlink "$target_path")', not '${expected_source}')" >&2
+        return 1
+    fi
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+        echo "[dry-run] Would remove symlink: ${target_path} -> ${expected_source}"
+    else
+        rm "$target_path"
+        echo "Removed symlink: ${target_path}"
+    fi
 }
 
 check_path() {
@@ -148,66 +231,60 @@ run_diagnostics() {
 }
 
 if [[ "$UNINSTALL" -eq 1 ]]; then
-    if [[ ! -e "$TARGET_BIN" && ! -L "$TARGET_BIN" ]]; then
-        echo "Nothing to uninstall: ${TARGET_BIN} does not exist."
-        exit 0
-    fi
-    if [[ ! -L "$TARGET_BIN" ]]; then
-        echo "Error: refusing to remove non-symlink file ${TARGET_BIN}" >&2
-        exit 1
-    fi
-    if ! is_same_target "$TARGET_BIN" "$SOURCE_BIN"; then
-        echo "Error: refusing to remove ${TARGET_BIN} (points to '$(readlink "$TARGET_BIN")', not '${SOURCE_BIN}')" >&2
-        exit 1
-    fi
-    if [[ "$DRY_RUN" -eq 1 ]]; then
-        echo "[dry-run] Would remove symlink: ${TARGET_BIN} -> ${SOURCE_BIN}"
-    else
-        rm "$TARGET_BIN"
-        echo "Removed symlink: ${TARGET_BIN}"
+    uninstall_symlink "$TARGET_BIN" "$SOURCE_BIN"
+    if [[ "$INSTALL_GUI" -eq 1 ]]; then
+        uninstall_symlink "$TARGET_GUI_BIN" "$SOURCE_GUI_BIN"
+        uninstall_symlink "$TARGET_DESKTOP" "$SOURCE_DESKTOP"
     fi
     exit 0
 fi
 
-# Install flow
+# Pre-flight validation before creating any symlinks
 if [[ ! -x "$SOURCE_BIN" ]]; then
     echo "Error: ${SOURCE_BIN} is not executable" >&2
     exit 1
 fi
 
-if [[ ! -d "$PREFIX" ]]; then
-    if [[ "$DRY_RUN" -eq 1 ]]; then
-        echo "[dry-run] Would create directory: ${PREFIX}"
-    else
-        mkdir -p "$PREFIX"
+if [[ "$INSTALL_GUI" -eq 1 ]]; then
+    if [[ ! -f "$SOURCE_DESKTOP" ]]; then
+        echo "Error: desktop entry not found at ${SOURCE_DESKTOP}" >&2
+        exit 1
+    fi
+    if [[ ! -x "$SOURCE_GUI_BIN" ]]; then
+        if [[ "$DRY_RUN" -eq 1 ]]; then
+            echo "[dry-run] Note: GUI release binary not found at ${SOURCE_GUI_BIN}"
+            echo "          Build it first with: cd \"${REPO_ROOT}/rust\" && cargo build --release -p c989m-gui"
+        else
+            echo "Error: GUI release binary not found or not executable at ${SOURCE_GUI_BIN}" >&2
+            echo "Build it first with:" >&2
+            echo "  cd \"${REPO_ROOT}/rust\" && cargo build --release -p c989m-gui" >&2
+            exit 1
+        fi
+    fi
+    # Refuse to clobber regular files before mutating anything
+    if [[ -e "$TARGET_GUI_BIN" && ! -L "$TARGET_GUI_BIN" ]]; then
+        echo "Error: ${TARGET_GUI_BIN} already exists and is not a symlink; refusing to overwrite." >&2
+        exit 1
+    fi
+    if [[ -e "$TARGET_DESKTOP" && ! -L "$TARGET_DESKTOP" ]]; then
+        echo "Error: ${TARGET_DESKTOP} already exists and is not a symlink; refusing to overwrite." >&2
+        exit 1
     fi
 fi
 
-if [[ -L "$TARGET_BIN" ]]; then
-    if is_same_target "$TARGET_BIN" "$SOURCE_BIN"; then
-        if [[ "$DRY_RUN" -eq 1 ]]; then
-            echo "[dry-run] Symlink already up to date: ${TARGET_BIN} -> ${SOURCE_BIN}"
-        else
-            echo "Symlink already up to date: ${TARGET_BIN} -> ${SOURCE_BIN}"
-        fi
-    else
-        if [[ "$DRY_RUN" -eq 1 ]]; then
-            echo "[dry-run] Would update symlink: ${TARGET_BIN} -> ${SOURCE_BIN} (currently $(readlink "$TARGET_BIN"))"
-        else
-            ln -sfn "$SOURCE_BIN" "$TARGET_BIN"
-            echo "Updated symlink: ${TARGET_BIN} -> ${SOURCE_BIN}"
-        fi
-    fi
-elif [[ -e "$TARGET_BIN" ]]; then
+if [[ -e "$TARGET_BIN" && ! -L "$TARGET_BIN" ]]; then
     echo "Error: ${TARGET_BIN} already exists and is not a symlink; refusing to overwrite." >&2
     exit 1
-else
-    if [[ "$DRY_RUN" -eq 1 ]]; then
-        echo "[dry-run] Would create symlink: ${TARGET_BIN} -> ${SOURCE_BIN}"
-    else
-        ln -s "$SOURCE_BIN" "$TARGET_BIN"
-        echo "Installed symlink: ${TARGET_BIN} -> ${SOURCE_BIN}"
-    fi
+fi
+
+# Install flow
+ensure_dir "$PREFIX"
+install_symlink "$SOURCE_BIN" "$TARGET_BIN"
+
+if [[ "$INSTALL_GUI" -eq 1 ]]; then
+    install_symlink "$SOURCE_GUI_BIN" "$TARGET_GUI_BIN"
+    ensure_dir "$APPLICATIONS_DIR"
+    install_symlink "$SOURCE_DESKTOP" "$TARGET_DESKTOP"
 fi
 
 check_path "$PREFIX"
