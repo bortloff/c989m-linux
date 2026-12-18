@@ -1,0 +1,280 @@
+"""Unified CLI entrypoint for Cloud Nine C989M (c989mctl)."""
+
+from __future__ import annotations
+
+import argparse
+import pathlib
+import sys
+from typing import Sequence
+
+from c989m.codec import (
+    LIGHT_NAMES,
+    WHEEL_NAMES,
+    format_key_spec,
+    format_rgb,
+    parse_key_spec,
+    parse_mode,
+    parse_rgb,
+    parse_wheel_func,
+)
+from c989m.keymap import (
+    KEYMAP_SLOTS,
+    LED_SLOTS,
+    cmd_keys,
+    key_slot_label,
+    led_slot_label,
+    register_subcommand as register_keys_subcommand,
+    resolve_key_slot,
+    resolve_led_slot,
+)
+from c989m.profile import (
+    cmd_profile,
+    profile_needs_device,
+    register_subcommand as register_profile_subcommand,
+)
+from c989m.protocol import C989MDevice, HidrawDevice, TABLES
+from c989m.restore import (
+    cmd_restore,
+    register_subcommand as register_restore_subcommand,
+)
+
+
+def cmd_status(dev: C989MDevice, _args: argparse.Namespace) -> int:
+    light = dev.read_table(TABLES["lighting"].read_op)
+    act = light[1088:1104]
+    mode_id = act[0]
+    mode_name = LIGHT_NAMES.get(mode_id, f"0x{mode_id:02x}")
+    lit = sum(1 for i in range(512, 1088, 4) if light[i + 1 : i + 4] != b"\x00\x00\x00")
+    print(
+        f"Lighting: mode={mode_name} (0x{mode_id:02x}) color={format_rgb(act[1], act[2], act[3])} "
+        f"rainbow={act[8]} brightness={act[9]} speed={act[10]} per_key_lit={lit}/{LED_SLOTS}"
+    )
+
+    wheel = dev.read_table(TABLES["wheel"].read_op)
+    wparts = []
+    for i in range(4):
+        f_id, r, g, b = wheel[i * 4 : i * 4 + 4]
+        wparts.append(f"{i + 1}:{WHEEL_NAMES.get(f_id, str(f_id))}({format_rgb(r, g, b)})")
+    print("Smart Wheel: " + "  ".join(wparts))
+
+    top = dev.read_table(TABLES["top"].read_op)
+    overrides = []
+    for idx in range(KEYMAP_SLOTS):
+        entry = bytes(top[idx * 4 : idx * 4 + 4])
+        if entry != b"\x00\x00\x00\x00":
+            label = key_slot_label(idx)
+            overrides.append(f"{label}={format_key_spec(entry)}")
+    print(f"Top Layer overrides ({len(overrides)}): " + (", ".join(overrides) if overrides else "none"))
+    return 0
+
+
+def cmd_rgb(dev: C989MDevice, args: argparse.Namespace) -> int:
+    data = dev.read_table(TABLES["lighting"].read_op)
+    mode_id = parse_mode(args.mode) if args.mode is not None else data[1088]
+    idx = 19 if mode_id == 0x80 else (mode_id - 1)
+    off = idx * 16
+    rec = bytearray(data[off : off + 16])
+    rec[0] = mode_id
+    if args.color is not None:
+        rec[1], rec[2], rec[3] = parse_rgb(args.color)
+        if args.rainbow is None:
+            rec[8] = 0
+    if args.rainbow is not None:
+        rec[8] = 1 if args.rainbow else 0
+    if args.brightness is not None:
+        if not (0 <= args.brightness <= 6):
+            raise ValueError("Brightness must be 0..6")
+        rec[9] = args.brightness
+    if args.speed is not None:
+        if not (0 <= args.speed <= 9):
+            raise ValueError("Speed must be 0..9")
+        rec[10] = args.speed
+    rec[14:16] = b"\xaa\x55"
+
+    data[off : off + 16] = rec
+    data[1088:1104] = rec
+    dev.write_table(TABLES["lighting"].write_op, bytes(data))
+    print(
+        f"Applied lighting: mode={LIGHT_NAMES.get(mode_id, hex(mode_id))} "
+        f"color={format_rgb(rec[1], rec[2], rec[3])} rainbow={rec[8]} bri={rec[9]} spd={rec[10]}"
+    )
+    return 0
+
+
+def cmd_perkey(dev: C989MDevice, args: argparse.Namespace) -> int:
+    data = dev.read_table(TABLES["lighting"].read_op)
+    if args.clear:
+        for i in range(LED_SLOTS):
+            data[512 + i * 4 : 512 + i * 4 + 4] = b"\x80\x00\x00\x00"
+    if args.fill is not None:
+        r, g, b = parse_rgb(args.fill)
+        for i in range(LED_SLOTS):
+            data[512 + i * 4 : 512 + i * 4 + 4] = bytes([0x80, r, g, b])
+    updated_labels: list[str] = []
+    for item in args.set or []:
+        if ":" not in item:
+            raise ValueError(f"Expected KEY_OR_SLOT:RRGGBB, got '{item}'")
+        slot_s, col_s = item.split(":", 1)
+        slot = resolve_led_slot(slot_s)
+        if col_s.strip().lower() == "off":
+            r, g, b = 0, 0, 0
+        else:
+            r, g, b = parse_rgb(col_s)
+        data[512 + slot * 4 : 512 + slot * 4 + 4] = bytes([0x80, r, g, b])
+        updated_labels.append(f"{led_slot_label(slot)}={format_rgb(r, g, b)}")
+
+    if not args.no_activate:
+        rec = bytearray(data[304:320])
+        rec[0] = 0x80
+        if args.brightness is not None:
+            if not (0 <= args.brightness <= 6):
+                raise ValueError("Brightness must be 0..6")
+            rec[9] = args.brightness
+        rec[14:16] = b"\xaa\x55"
+        data[304:320] = rec
+        data[1088:1104] = rec
+
+    dev.write_table(TABLES["lighting"].write_op, bytes(data))
+    suffix = f" ({', '.join(updated_labels)})" if updated_labels else ""
+    print(f"Per-key lighting updated{suffix}.")
+    return 0
+
+
+def cmd_wheel(dev: C989MDevice, args: argparse.Namespace) -> int:
+    if not (1 <= args.slot <= 4):
+        raise ValueError("Smart Wheel slot must be 1..4")
+    data = dev.read_table(TABLES["wheel"].read_op)
+    off = (args.slot - 1) * 4
+    if args.func is not None:
+        data[off] = parse_wheel_func(args.func)
+    if args.color is not None:
+        r, g, b = parse_rgb(args.color)
+        data[off + 1 : off + 4] = bytes([r, g, b])
+    data[62:64] = b"\xaa\x55"
+    dev.write_table(TABLES["wheel"].write_op, bytes(data))
+    f_id, r, g, b = data[off : off + 4]
+    print(
+        f"Smart Wheel slot {args.slot} -> func={WHEEL_NAMES.get(f_id, f_id)} "
+        f"color={format_rgb(r, g, b)}"
+    )
+    return 0
+
+
+def cmd_remap(dev: C989MDevice, args: argparse.Namespace) -> int:
+    spec = TABLES["top"] if args.layer == "top" else TABLES["fn"]
+    slot = resolve_key_slot(args.slot)
+    entry = parse_key_spec(args.to)
+    data = dev.read_table(spec.read_op)
+    data[slot * 4 : slot * 4 + 4] = entry
+    data[638:640] = b"\xaa\x55"
+    dev.write_table(spec.write_op, bytes(data))
+    label = key_slot_label(slot)
+    print(f"Remapped {args.layer} slot {slot} ({label}) -> {format_key_spec(entry)} ({entry.hex()})")
+    return 0
+
+
+def cmd_backup(dev: C989MDevice, args: argparse.Namespace) -> int:
+    out_dir = pathlib.Path(args.dir).expanduser()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for spec in TABLES.values():
+        data = dev.read_table(spec.read_op)
+        path = out_dir / spec.filename
+        path.write_bytes(data)
+        print(f"Saved {len(data):4d}B -> {path}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(prog="c989mctl", description="Cloud Nine C989M Linux controller")
+    ap.add_argument("-d", "--device", help="Override /dev/hidrawX path")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("status", help="Read current lighting, Smart Wheel, and Top-layer overrides")
+
+    p_rgb = sub.add_parser("rgb", help="Set global lighting mode, color, brightness, or speed")
+    p_rgb.add_argument("-m", "--mode", help="Mode name (static, breath, spectrum, user, ...) or 1..19")
+    p_rgb.add_argument("-c", "--color", help="Hex RGB color (e.g. 00ffcc or #00ffcc)")
+    p_rgb.add_argument("-b", "--brightness", type=int, help="Brightness 0..6 (0=off)")
+    p_rgb.add_argument("-s", "--speed", type=int, help="Animation speed 0..9")
+    p_rgb.add_argument("-r", "--rainbow", type=int, choices=[0, 1], help="Full-spectrum toggle (0 or 1)")
+
+    p_pk = sub.add_parser("perkey", help="Edit per-key LED table (144 slots) and activate User mode")
+    p_pk.add_argument("--clear", action="store_true", help="Turn off all 144 per-key LEDs first")
+    p_pk.add_argument("--fill", help="Fill all 144 per-key LEDs with RRGGBB first")
+    p_pk.add_argument(
+        "--set",
+        action="append",
+        metavar="KEY_OR_SLOT:RRGGBB",
+        help="Set LED by key name (W, ESC, M1, ...) or slot 0..143 (repeatable)",
+    )
+    p_pk.add_argument("-b", "--brightness", type=int, help="User-mode brightness 0..6")
+    p_pk.add_argument("--no-activate", action="store_true", help="Update per-key table without switching to user mode")
+
+    p_wh = sub.add_parser("wheel", help="Configure Smart Wheel slot 1..4")
+    p_wh.add_argument("slot", type=int, help="Wheel mode slot (1..4)")
+    p_wh.add_argument("-f", "--func", help="Function: volume, task, scroll, brightness, or 0..5")
+    p_wh.add_argument("-c", "--color", help="Ring LED hex color RRGGBB")
+
+    p_rm = sub.add_parser("remap", help="Read-modify-write a single key slot on Top or Fn layer")
+    p_rm.add_argument("slot", help="Key name (M1..M4, COPY, ESC, CAPSLOCK, ...) or index 0..158")
+    p_rm.add_argument("to", help="Target: f13, ctrl+shift+x, mouse:back, consumer:0x0192, blank, default, raw:XXXXXXXX")
+    p_rm.add_argument("-l", "--layer", choices=["top", "fn"], default="top")
+
+    p_bk = sub.add_parser("backup", help="Dump all 5 onboard flash tables locally")
+    p_bk.add_argument("dir", nargs="?", default="~/.config/c989m/backup")
+
+    register_restore_subcommand(sub)
+    register_keys_subcommand(sub)
+    register_profile_subcommand(sub)
+    return ap
+
+
+def _needs_device(args: argparse.Namespace) -> bool:
+    if args.cmd == "keys":
+        return False
+    if args.cmd == "restore" and getattr(args, "validate_only", False):
+        return False
+    if args.cmd == "profile":
+        return profile_needs_device(args)
+    return True
+
+
+def dispatch(args: argparse.Namespace, dev: C989MDevice | None) -> int:
+    if args.cmd == "keys":
+        cmd_keys(None, args)
+        return 0
+    if args.cmd == "restore":
+        return cmd_restore(dev, args)
+    if args.cmd == "profile":
+        return cmd_profile(dev, args)
+
+    if dev is None:
+        raise RuntimeError(f"Device connection is required for '{args.cmd}'")
+
+    handlers = {
+        "status": cmd_status,
+        "rgb": cmd_rgb,
+        "perkey": cmd_perkey,
+        "wheel": cmd_wheel,
+        "remap": cmd_remap,
+        "backup": cmd_backup,
+    }
+    return handlers[args.cmd](dev, args)
+
+
+def main(argv: Sequence[str] | None = None, *, device: C989MDevice | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if not _needs_device(args):
+        return dispatch(args, None)
+
+    if device is not None:
+        return dispatch(args, device)
+
+    with HidrawDevice.open(args.device) as dev:
+        return dispatch(args, dev)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,82 @@
+# Cloud Nine C989M (ErgoFS) — Declarative Profile Example
+#
+# Usage:
+#   c989mctl profile validate examples/profile.toml
+#   c989mctl profile diff examples/profile.toml
+#   c989mctl profile apply examples/profile.toml --dry-run
+#   c989mctl profile apply examples/profile.toml
+#
+# Omitted top-level sections (and omitted keymap layers) are never read or
+# flashed, avoiding unnecessary SPI flash wear.
+
+[meta]
+name = "hyprland-f13-f20"
+description = "C989M Linux Hyprland baseline: left-column F13-F20, Smart Wheel 1-4, static red + WASD white per-key accents"
+
+[lighting]
+# Built-in effect name (static, breath, spectrum, volcano, user, ...) or 1..19 / 0x80
+mode = "static"
+color = "#ff0000"
+brightness = 5   # 0 (off) .. 6 (max)
+speed = 6        # 0 .. 9
+rainbow = false  # false (0) or true (1)
+
+[lighting.per_key]
+# base: "keep" (preserve existing LEDs), "clear" (all off), or "#RRGGBB" (fill all 144)
+base = "clear"
+# Keep global `mode = "static"` active while still storing the per-key table.
+# Set `activate = true` (or omit `lighting.mode`) to switch to per-key `user` mode.
+activate = false
+
+[lighting.per_key.keys]
+# Guaranteed anchor names (W/A/S/D) or numeric LED slot indices (0..143).
+# Use "off" to turn off a specific key after filling.
+W = "#ffffff"
+A = "#ffffff"
+S = "#ffffff"
+D = "#ffffff"
+
+# Smart Wheel slots 1..4: func = volume | task | scroll | brightness | 0..5
+[wheel.1]
+func = "volume"
+color = "#ffffff"
+
+[wheel.2]
+func = "task"
+color = "#ff2020"
+
+[wheel.3]
+func = "scroll"
+color = "#4c20ff"
+
+[wheel.4]
+func = "brightness"
+color = "#20ff20"
+
+# Top layer keymap (`0x10`/`0x11`): left-column macro/edit keys mapped to F13-F20
+# (requires the HID-BPF descriptor fixup so Linux hid-input passes F13-F24).
+[keymap.top]
+# base: "keep" (overlay on current bindings) or "default" (reset all other slots to firmware default)
+base = "default"
+
+[keymap.top.bindings]
+M1 = "f13"
+M2 = "f14"
+M3 = "f15"
+M4 = "f16"
+SELECT_ALL = "f17"
+COPY = "f18"
+PASTE = "f19"
+CUT = "f20"
+
+# Optional Fn layer keymap (`0x26`/`0x27`) — omitted by default so Fn table is untouched.
+# Shorthand flat form is also supported (defaults to base = "keep"):
+#
+# [keymap.fn]
+# 2 = "consumer:0x0183"
+# 3 = "consumer:0x00cd"
+
+# Optional System Settings (`0x16`/`0x17`) — omitted by default so settings table is untouched.
+#
+# [settings]
+# bytes = { "0" = 0 }

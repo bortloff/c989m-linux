@@ -1,0 +1,9 @@
+#!/usr/bin/env python3
+"""Cloud Nine C989M Linux controller CLI entrypoint."""
+
+import sys
+
+from c989m.cli import main
+
+if __name__ == "__main__":
+    sys.exit(main())
