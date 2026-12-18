@@ -29,7 +29,8 @@ from c989m.keymap import (
     resolve_key_slot,
     resolve_led_slot,
 )
-from c989m.protocol import C989MDevice, TABLES
+from c989m.protocol import C989MDevice, TABLES, atomic_write_text
+from c989m.restore import validate_table_payload
 
 _TOP_LEVEL_KEYS = frozenset({"meta", "lighting", "wheel", "keymap", "settings"})
 _META_KEYS = frozenset({"name", "description"})
@@ -657,7 +658,13 @@ def _diff_lighting(current: bytes, target: bytes) -> list[str]:
                 f"active.tail: {old_act[14:16].hex()} -> {new_act[14:16].hex()}"
             )
 
-    active_idx = 19 if new_act[0] == 0x80 else (new_act[0] - 1)
+    active_mode = new_act[0]
+    if not (1 <= active_mode <= 19 or active_mode == 0x80):
+        raise ValueError(
+            f"Invalid active lighting mode id 0x{active_mode:02x} at offset 1088 "
+            "(expected 0x01..0x13 or 0x80)"
+        )
+    active_idx = 19 if active_mode == 0x80 else (active_mode - 1)
     for idx in range(20):
         off = idx * 16
         old_rec = current[off : off + 16]
@@ -833,6 +840,16 @@ def apply_profile(
     written_tables: list[str] = []
     skipped_tables: list[str] = []
 
+    if not dry_run:
+        for change in plan.changes:
+            if change.changed:
+                val = validate_table_payload(change.table, change.target)
+                if not val.valid:
+                    raise ValueError(
+                        f"Refusing to apply profile: table '{change.table}' "
+                        f"(04 {change.write_op:02x}) failed validation: {'; '.join(val.errors)}"
+                    )
+
     for change in plan.changes:
         if not change.changed:
             skipped_tables.append(change.table)
@@ -958,6 +975,11 @@ def export_profile_dict(
         data = bytes(dev.read_table(TABLES["lighting"].read_op))
         act = data[1088:1104]
         mode_id = act[0]
+        if not (1 <= mode_id <= 19 or mode_id == 0x80):
+            raise ValueError(
+                f"Invalid active lighting mode id 0x{mode_id:02x} at offset 1088 "
+                "(expected 0x01..0x13 or 0x80)"
+            )
         lighting: dict[str, Any] = {
             "mode": LIGHT_NAMES.get(mode_id, mode_id),
             "color": format_rgb(act[1], act[2], act[3]),
@@ -1243,8 +1265,7 @@ def cmd_profile(dev: C989MDevice | None, args: argparse.Namespace) -> int:
         output_path = getattr(args, "output", None)
         if output_path:
             out_file = pathlib.Path(output_path).expanduser()
-            out_file.parent.mkdir(parents=True, exist_ok=True)
-            out_file.write_text(text, encoding="utf-8")
+            atomic_write_text(out_file, text)
             print(f"Exported {out_fmt.upper()} profile -> {out_file}")
         else:
             print(text, end="")

@@ -11,10 +11,10 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import math
-import os
 import pathlib
 import shlex
-import tempfile
+import signal
+import threading
 import time
 from typing import Any, Callable
 
@@ -29,7 +29,7 @@ from c989m.keymap import (
     list_slots,
     resolve_led_slot,
 )
-from c989m.protocol import C989MDevice, TABLES, checksum16
+from c989m.protocol import C989MDevice, TABLES, atomic_write_bytes, checksum16
 from c989m.restore import TableDiff, diff_table_bytes, validate_table_payload
 
 DEFAULT_BACKUP_PATH = "~/.cache/c989m/probe-restore-0x12.bin"
@@ -353,28 +353,7 @@ def save_original_lighting(
         if not overwrite and _is_valid_backup_file(target):
             return target, False
 
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path: str | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="wb",
-            dir=str(target.parent),
-            prefix=f".{target.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as tmp:
-            tmp_path = tmp.name
-            tmp.write(raw)
-            tmp.flush()
-        os.replace(tmp_path, target)
-        tmp_path = None
-    finally:
-        if tmp_path is not None:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-
+    atomic_write_bytes(target, raw)
     return target, True
 
 
@@ -392,68 +371,98 @@ def run_probe_light(
 ) -> ProbeLightResult:
     """Safely flash a 1-to-6 color probe batch to ``0x13`` with backup & restore."""
     if hold_seconds is not None:
-        if isinstance(hold_seconds, bool) or hold_seconds < 0:
-            raise ValueError(f"hold_seconds must be >= 0, got {hold_seconds!r}")
+        if (
+            isinstance(hold_seconds, bool)
+            or not isinstance(hold_seconds, (int, float))
+            or not math.isfinite(hold_seconds)
+            or hold_seconds < 0
+        ):
+            raise ValueError(
+                f"hold_seconds must be a finite number >= 0, got {hold_seconds!r}"
+            )
 
     spec = TABLES["lighting"]
-    current_lighting = _validate_lighting_or_raise(
-        dev.read_table(spec.read_op),
-        "Device 0x12 lighting table",
-    )
-    probe_payload = build_probe_lighting_table(
-        current_lighting, batch, brightness=brightness
-    )
     resolved_backup = pathlib.Path(backup_path).expanduser()
-
-    if dry_run:
-        preserved = (not overwrite_backup) and _is_valid_backup_file(resolved_backup)
-        return ProbeLightResult(
-            batch=batch,
-            backup_path=resolved_backup,
-            backup_written=False,
-            backup_preserved=preserved,
-            probe_written=False,
-            restored=False,
-            dry_run=True,
-            brightness=brightness,
-            probe_payload=probe_payload,
-        )
-
-    resolved_backup, wrote_new = save_original_lighting(
-        current_lighting,
-        resolved_backup,
-        overwrite=overwrite_backup,
-    )
-    backup_preserved = not wrote_new
-    restore_bytes = _validate_lighting_or_raise(
-        resolved_backup.read_bytes(),
-        f"Saved backup '{resolved_backup}'",
-    )
-
-    dev.write_table(spec.write_op, probe_payload)
-
-    if not restore_after:
-        return ProbeLightResult(
-            batch=batch,
-            backup_path=resolved_backup,
-            backup_written=wrote_new,
-            backup_preserved=backup_preserved,
-            probe_written=True,
-            restored=False,
-            dry_run=False,
-            brightness=brightness,
-            probe_payload=probe_payload,
-        )
-
+    restored = False
     try:
-        if wait_fn is not None:
-            wait_fn()
-        elif hold_seconds is not None:
-            time.sleep(hold_seconds)
-        else:
-            input("Press Enter to restore original lighting...")
-    finally:
-        dev.write_table(spec.write_op, restore_bytes)
+        current_lighting = _validate_lighting_or_raise(
+            dev.read_table(spec.read_op),
+            "Device 0x12 lighting table",
+        )
+        probe_payload = build_probe_lighting_table(
+            current_lighting, batch, brightness=brightness
+        )
+
+        if dry_run:
+            preserved = (not overwrite_backup) and _is_valid_backup_file(resolved_backup)
+            return ProbeLightResult(
+                batch=batch,
+                backup_path=resolved_backup,
+                backup_written=False,
+                backup_preserved=preserved,
+                probe_written=False,
+                restored=False,
+                dry_run=True,
+                brightness=brightness,
+                probe_payload=probe_payload,
+            )
+
+        resolved_backup, wrote_new = save_original_lighting(
+            current_lighting,
+            resolved_backup,
+            overwrite=overwrite_backup,
+        )
+        backup_preserved = not wrote_new
+        restore_bytes = _validate_lighting_or_raise(
+            resolved_backup.read_bytes(),
+            f"Saved backup '{resolved_backup}'",
+        )
+
+        dev.write_table(spec.write_op, probe_payload)
+
+        if not restore_after:
+            return ProbeLightResult(
+                batch=batch,
+                backup_path=resolved_backup,
+                backup_written=wrote_new,
+                backup_preserved=backup_preserved,
+                probe_written=True,
+                restored=False,
+                dry_run=False,
+                brightness=brightness,
+                probe_payload=probe_payload,
+            )
+
+        deferred_sigint = False
+        try:
+            if wait_fn is not None:
+                wait_fn()
+            elif hold_seconds is not None:
+                time.sleep(hold_seconds)
+            else:
+                input("Press Enter to restore original lighting...")
+        finally:
+            in_main = threading.current_thread() is threading.main_thread()
+            prev_handler: Any = None
+            if in_main:
+                def _defer_sigint(_signum: int, _frame: Any) -> None:
+                    nonlocal deferred_sigint
+                    deferred_sigint = True
+
+                prev_handler = signal.signal(signal.SIGINT, _defer_sigint)
+            try:
+                dev.write_table(spec.write_op, restore_bytes)
+                restored = True
+            finally:
+                if in_main and prev_handler is not None:
+                    signal.signal(signal.SIGINT, prev_handler)
+
+        if deferred_sigint:
+            raise KeyboardInterrupt()
+    except KeyboardInterrupt as exc:
+        setattr(exc, "probe_restored", restored)
+        setattr(exc, "probe_backup_path", resolved_backup)
+        raise
 
     return ProbeLightResult(
         batch=batch,
@@ -830,8 +839,17 @@ def cmd_probe(dev: C989MDevice | None, args: argparse.Namespace) -> int:
                 hold_seconds=args.hold_seconds,
                 overwrite_backup=bool(args.overwrite_backup),
             )
-        except KeyboardInterrupt:
-            print("\nInterrupted — original lighting restored.")
+        except KeyboardInterrupt as exc:
+            if getattr(exc, "probe_restored", False):
+                print("\nInterrupted — original lighting restored.")
+            else:
+                bak = getattr(exc, "probe_backup_path", pathlib.Path(backup_arg).expanduser())
+                cmd = _format_restore_command(backup_arg)
+                print(
+                    f"\nInterrupted — original lighting restore did NOT complete. "
+                    f"Backup path: {bak}\n"
+                    f"Restore manually with:\n  {cmd}"
+                )
             return 130
 
         if result.dry_run:

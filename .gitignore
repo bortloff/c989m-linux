@@ -8,4 +8,6 @@ packaging/src/
 packaging/pkg/
 packaging/*.pkg.tar.*
 rust/target/
+bpf/vmlinux.h
+bpf/*.o
 

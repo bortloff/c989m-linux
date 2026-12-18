@@ -961,7 +961,7 @@ impl WheelFunc {
             Self::Volume => "Volume",
             Self::TaskSwitcher => "Task Switcher",
             Self::VerticalScroll => "Vertical Scroll",
-            Self::Brightness => "Brightness",
+            Self::Brightness => "Display Brightness",
             Self::HorizontalScroll => "Horizontal Scroll",
             Self::KeyboardBacklight => "Keyboard Backlight",
         }

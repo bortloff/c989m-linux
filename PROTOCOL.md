@@ -2,7 +2,7 @@
 
 ## Hardware & Environment
 - **Device:** Cloud Nine C989M (SONiX OEM controller, USB `0c45:8006`, firmware `1.82.0.0`)
-- **Host:** CachyOS Linux (`vdop`), Hyprland
+- **Host:** Linux (Wayland / X11; tested on Arch/CachyOS + Hyprland)
 - **USB Interfaces:**
   - `if00`: 79-byte Boot/6KRO keyboard + 64-byte vendor Feature Report (Report ID `0x00`). All configuration I/O uses `if00`.
   - `if01`: 268-byte NKRO + Consumer Control + Mouse + Smart Wheel dial.
@@ -47,7 +47,7 @@ Linux `hidraw` `HIDIOCSFEATURE`/`HIDIOCGFEATURE` requires a leading `0x00` Repor
 
 ### Keymaps (`0x10`/`0x11`, `0x26`/`0x27`)
 - 159 × 4-byte slots (`payload[slot*4 : slot*4+4]`), 18-column row stride.
-- **Confirmed Left-Column Slots (currently flashed to `F13`–`F20`):**
+- **Confirmed Left-Column Slots (default example mapping: `F13`–`F20`):**
   - `M1=17` (`F13`), `M2=35` (`F14`), `M3=53` (`F15`), `M4=71` (`F16`)
   - `SELECT_ALL=90` (`F17`), `COPY=18` (`F18`), `PASTE=36` (`F19`), `CUT=54` (`F20`)
 - **4-Byte Slot Encodings:**
@@ -74,7 +74,7 @@ Linux `hidraw` `HIDIOCSFEATURE`/`HIDIOCGFEATURE` requires a leading `0x00` Repor
 | `0` | `volume` | Volume | System volume up/down |
 | `1` | `task` | Task Switcher | Alt+Tab task switcher |
 | `2` | `scroll` | Vertical Scroll | Vertical mouse wheel scroll |
-| `3` | `brightness` | Brightness | Display brightness up/down |
+| `3` | `brightness` | Display Brightness | Display brightness up/down |
 | `4` | `hscroll` | Horizontal Scroll | Horizontal scroll (`hscroll`) |
 | `5` | `backlight` | Keyboard Backlight | Onboard keyboard LED brightness (`backlight`) |
 
@@ -86,7 +86,7 @@ Linux `hidraw` `HIDIOCSFEATURE`/`HIDIOCGFEATURE` requires a leading `0x00` Repor
   - Launch offline Demo Mode explicitly: `./rust/target/release/c989m-gui --demo`
 - **Review & Apply / Direct Apply:** Edits stay staged in memory until you click **Apply**. By default this opens the **Review & Apply** diff modal; power users can optionally bypass the confirmation modal (*Skip this dialog next time* in the modal, or toggle *Confirm before flashing* in **System** — persisted in `${XDG_CONFIG_HOME:-~/.config}/c989m/gui.toml` as `skip_apply_confirm`). All 5 hardware safety gates remain active either way.
 - **User & Arch/CachyOS installation:**
-  - Non-root user install (symlinks `c989mctl` + `c989m-gui` into `~/.local/bin/` and `rust/assets/c989m.desktop` into `~/.local/share/applications/`): `./packaging/install-user.sh --gui` (remove with `./packaging/install-user.sh --gui --uninstall`).
+  - Non-root user install (symlinks `c989mctl` + `c989m-gui` into `~/.local/bin/` and writes `~/.local/share/applications/c989m.desktop` with an absolute `Exec=` path): `./packaging/install-user.sh --gui` (remove with `./packaging/install-user.sh --gui --uninstall`).
   - Arch/CachyOS package: `packaging/PKGBUILD-gui` (`cd packaging && makepkg -p PKGBUILD-gui -si`).
 - **Architecture & Specification Docs (`docs/`):**
   - [REQUIREMENTS.md](docs/REQUIREMENTS.md) — Functional, safety, and non-functional requirements
@@ -95,7 +95,7 @@ Linux `hidraw` `HIDIOCSFEATURE`/`HIDIOCGFEATURE` requires a leading `0x00` Repor
   - [RUST_BLUEPRINT.md](docs/RUST_BLUEPRINT.md) — Rust engineering guardrails, lints, and RAII locking conventions
   - [TASKS.md](docs/TASKS.md) — Wave-based execution checklist and audit gates
 
-## Current State & Good Next Steps
+## Tooling & Repository Overview
 - Modular Python package in `./c989m/` with thin CLI wrapper `./c989mctl` (zero external dependencies; Python 3.11+ stdlib `tomllib`/`json`).
 - Native Rust workspace in `./rust/` (`c989m-core` library + `c989m-gui` desktop configurator) with full TOML/JSON profile parity with `c989mctl`.
 - Supported subcommands (non-root via `udev/70-c989m.rules`):

@@ -10,7 +10,8 @@
 #
 # Environment variables (optional):
 #   C989MCTL            Explicit path to the c989mctl executable.
-#   C989M_LOCK_FILE     Override flock path (default: $XDG_RUNTIME_DIR/c989mctl.lock).
+#   C989M_LOCK_FILE     Override flock path (default: $XDG_RUNTIME_DIR/c989mctl.lock
+#                       or /tmp/c989mctl-<uid>.lock when XDG_RUNTIME_DIR is unset).
 #   C989M_LOCK_TIMEOUT  Seconds to wait for the lock (default: 5).
 #   C989M_HOOK_LOG      Append timestamped diagnostics to this file when set.
 #   C989M_HOOK_DEBUG    Set to 1 to emit diagnostics to stderr.
@@ -77,8 +78,13 @@ if ! BIN="$(resolve_c989mctl)"; then
     fail_or_noop 127 "c989mctl not found (checked C989MCTL, PATH, ~/.local/bin, repo root)"
 fi
 
-LOCK_DIR="${XDG_RUNTIME_DIR:-/tmp}"
-LOCK_FILE="${C989M_LOCK_FILE:-${LOCK_DIR}/c989mctl.lock}"
+if [[ -n "${C989M_LOCK_FILE:-}" ]]; then
+    LOCK_FILE="$C989M_LOCK_FILE"
+elif [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
+    LOCK_FILE="${XDG_RUNTIME_DIR}/c989mctl.lock"
+else
+    LOCK_FILE="/tmp/c989mctl-${UID:-$(id -u)}.lock"
+fi
 LOCK_TIMEOUT="${C989M_LOCK_TIMEOUT:-5}"
 
 run_c989mctl() {
@@ -95,10 +101,22 @@ run_c989mctl() {
 }
 
 if command -v flock >/dev/null 2>&1; then
-    exec 9>"$LOCK_FILE" 2>/dev/null || fail_or_noop 1 "failed to open lock file: ${LOCK_FILE}"
+    lock_parent="$(dirname "$LOCK_FILE")"
+    if [[ -n "$lock_parent" && ! -d "$lock_parent" ]]; then
+        mkdir -p "$lock_parent" 2>/dev/null || true
+    fi
+    old_umask="$(umask)"
+    umask 077
+    open_rc=0
+    exec 9>>"$LOCK_FILE" 2>/dev/null || open_rc=$?
+    umask "$old_umask"
+    if [[ "$open_rc" -ne 0 ]]; then
+        fail_or_noop 1 "failed to open lock file: ${LOCK_FILE}"
+    fi
     if ! flock -w "$LOCK_TIMEOUT" 9; then
         fail_or_noop 1 "timed out after ${LOCK_TIMEOUT}s waiting for lock: ${LOCK_FILE}"
     fi
+    export C989M_LOCK_HELD=1
 fi
 
 rc=0

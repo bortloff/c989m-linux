@@ -11,9 +11,13 @@ pkgver=0.2.0
 pkgrel=1
 pkgdesc="Native Rust + egui desktop configurator for the Cloud Nine C989M (ErgoFS) keyboard"
 arch=('x86_64' 'aarch64')
-license=('MIT')
+url="https://github.com/sharivegas/c989m-linux"
+license=('MIT' 'OFL-1.1' 'LicenseRef-Bitstream-Vera')
 depends=(
+    'gcc-libs'
+    'glibc'
     'hidapi'
+    'libglvnd'
     'libxkbcommon'
     'wayland'
 )
@@ -21,6 +25,10 @@ makedepends=(
     'cargo'
 )
 optdepends=(
+    'libx11: X11 session support'
+    'libxcursor: X11 session support'
+    'libxi: X11 session support'
+    'libxkbcommon-x11: X11 session support'
     'xdg-desktop-portal: native file dialogs over D-Bus'
     'c989m-linux: CLI controller, udev rules, and declarative profile tools'
     'udev-hid-bpf: attach HID-BPF descriptor patch for F13-F24'
@@ -41,25 +49,33 @@ prepare() {
     # Stage a clean copy of the local checkout into $srcdir without build/VCS artifacts
     tar -C "${_repo_root}" \
         --exclude='.git' \
+        --exclude='.venv' \
         --exclude='__pycache__' \
         --exclude='*.pyc' \
         --exclude='dist' \
         --exclude='build' \
         --exclude='*.egg-info' \
         --exclude='rust/target' \
+        --exclude='bpf/vmlinux.h' \
+        --exclude='bpf/*.o' \
         --exclude='packaging/src' \
         --exclude='packaging/pkg' \
         --exclude='packaging/*.pkg.tar.*' \
         -cf - . | tar -C "${srcdir}/${pkgname}-${pkgver}" -xf -
+
+    cd "${srcdir}/${pkgname}-${pkgver}/rust"
+    cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
 }
 
 build() {
     cd "${srcdir}/${pkgname}-${pkgver}/rust"
+    export CARGO_TARGET_DIR=target
     cargo build --release --locked -p c989m-gui
 }
 
 check() {
     cd "${srcdir}/${pkgname}-${pkgver}/rust"
+    export CARGO_TARGET_DIR=target
     cargo test --workspace --locked
 }
 
@@ -72,4 +88,6 @@ package() {
         "$pkgdir/usr/share/applications/c989m.desktop"
     install -Dm644 LICENSE \
         "$pkgdir/usr/share/licenses/${pkgname}/LICENSE"
+    install -Dm644 rust/assets/fonts/LICENSES.txt \
+        "$pkgdir/usr/share/licenses/${pkgname}/FONT-LICENSES.txt"
 }

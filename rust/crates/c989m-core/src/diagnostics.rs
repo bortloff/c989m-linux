@@ -91,8 +91,8 @@ mod linux {
 
     use super::{CheckStatus, DiagnosticCheck, HostDiagnostics};
 
-    const UDEV_FIX_CMD: &str = "sudo install -Dm644 udev/70-c989m.rules /etc/udev/rules.d/70-c989m.rules && sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=hidraw";
-    const BPF_FIX_CMD: &str = "clang -O2 -g -target bpf -I bpf -c bpf/0010-CloudNine__C989M.bpf.c -o /tmp/0010-CloudNine__C989M.bpf.o && sudo udev-hid-bpf install /tmp/0010-CloudNine__C989M.bpf.o";
+    const UDEV_FIX_CMD: &str = r#"printf '%s\n' 'SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0c45", ATTRS{idProduct}=="8006", ENV{C989M_HIDRAW}="1"' 'SUBSYSTEM=="hidraw", ENV{C989M_HIDRAW}=="1", ATTRS{bInterfaceNumber}=="00", TAG+="uaccess"' | sudo tee /etc/udev/rules.d/70-c989m.rules >/dev/null && sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=hidraw"#;
+    const BPF_FIX_CMD: &str = "BPF_DIR=$([ -d bpf ] && echo bpf || echo /usr/share/c989m-linux/bpf) && bpftool btf dump file /sys/kernel/btf/vmlinux format c > /tmp/vmlinux.h && clang -O2 -g -target bpf -I /tmp -I \"$BPF_DIR\" -c \"$BPF_DIR/0010-CloudNine__C989M.bpf.c\" -o /tmp/0010-CloudNine__C989M.bpf.o && sudo udev-hid-bpf install /tmp/0010-CloudNine__C989M.bpf.o";
 
     const IF00_RDESC_LEN: usize = 79;
     const RDESC_PATCHED: [u8; 3] = [0x2A, 0xFF, 0x00];
@@ -405,7 +405,7 @@ mod linux {
                         "Stock HID descriptor caps keys at Usage 0x65 (F13–F24 dropped by Linux hid-input)"
                             .to_owned(),
                     detail: Some(
-                        "79-byte if00 report_descriptor[59..62] == 2a 65 00. Install the udev-hid-bpf patch to enable F13–F24 macro bindings."
+                        "79-byte if00 report_descriptor[59..62] == 2a 65 00. Requires clang, bpftool, libbpf, and udev-hid-bpf to compile and install the F13–F24 descriptor patch."
                             .to_owned(),
                     ),
                     fix_command: Some(BPF_FIX_CMD.to_owned()),
@@ -573,18 +573,24 @@ mod linux {
             assert!(diag.bpf_missing());
 
             let hidraw_card = diag.checks.iter().find(|c| c.id == "hidraw").unwrap();
-            assert!(
-                hidraw_card
-                    .fix_command
-                    .as_deref()
-                    .unwrap()
-                    .contains("udev/70-c989m.rules")
-            );
+            let udev_cmd = hidraw_card.fix_command.as_deref().unwrap();
+            assert!(udev_cmd.starts_with("printf '%s\\n'"));
+            assert!(udev_cmd.contains("ATTRS{idVendor}==\"0c45\""));
+            assert!(udev_cmd.contains("ATTRS{idProduct}==\"8006\""));
+            assert!(udev_cmd.contains("ATTRS{bInterfaceNumber}==\"00\""));
+            assert!(udev_cmd.contains("sudo tee /etc/udev/rules.d/70-c989m.rules >/dev/null"));
+            assert!(udev_cmd.contains("udevadm control --reload-rules"));
+            assert!(udev_cmd.contains("udevadm trigger --subsystem-match=hidraw"));
+            assert!(!udev_cmd.contains(" udev/70-c989m.rules"));
 
             let bpf_card = diag.checks.iter().find(|c| c.id == "hid_bpf").unwrap();
             let bpf_cmd = bpf_card.fix_command.as_deref().unwrap();
+            assert!(bpf_cmd.contains("bpftool btf dump"));
+            assert!(bpf_cmd.contains("/tmp/vmlinux.h"));
+            assert!(bpf_cmd.contains("-I /tmp"));
             assert!(bpf_cmd.contains("udev-hid-bpf install"));
             assert!(bpf_cmd.contains("0010-CloudNine__C989M.bpf.o"));
+            assert!(bpf_card.detail.as_deref().unwrap().contains("libbpf"));
 
             let _ = fs::remove_dir_all(&sys);
         }

@@ -286,6 +286,8 @@ pub enum UiAction {
         /// Optional description.
         description: String,
     },
+    /// Overwrite an existing saved profile in the library with the current staged workspace.
+    UpdateProfile(PathBuf),
     /// Duplicate an existing saved profile.
     DuplicateProfile {
         /// Source profile path.
@@ -507,6 +509,8 @@ pub struct AppState {
     pub connection: ConnectionMode,
     /// Optional status detail (e.g. `/dev/hidraw0` or fallback reason).
     pub connection_detail: Option<String>,
+    /// `true` when startup fell back to Demo Mode due to a live-connect error.
+    pub live_fallback_error: bool,
     /// Last-read authoritative snapshot of all 5 tables on the keyboard / demo device.
     pub snapshot: DeviceTables,
     /// In-memory staged tables edited directly by UI controls.
@@ -547,6 +551,10 @@ pub struct AppState {
     pub probe_brightness: Brightness,
     /// Path to an active recovery backup if a test batch was lit.
     pub probe_active_backup: Option<PathBuf>,
+    /// Connection mode (`Live` or `Demo`) that owns `probe_active_backup`.
+    pub probe_backup_mode: Option<ConnectionMode>,
+    /// Saved `(connection, connection_detail)` prior to a `Connecting` attempt so failure restores UI/worker sync.
+    prev_connection: Option<(ConnectionMode, Option<String>)>,
     /// Whether post-write read-back verification is enabled.
     pub verify_readback: bool,
     /// Whether clicking the top-bar Apply CTA flashes directly without opening the Review & Apply modal.
@@ -578,14 +586,14 @@ impl AppState {
             .filter(|rec| rec.color != Rgb::OFF)
             .map_or(Rgb::new(0x22, 0xD3, 0xEE), |rec| rec.color);
 
-        let default_probe_backup = probe::default_backup_path();
-        let probe_active_backup = default_probe_backup
-            .is_file()
-            .then_some(default_probe_backup);
+        let demo_probe_backup = probe::demo_backup_path();
+        let probe_active_backup = demo_probe_backup.is_file().then_some(demo_probe_backup);
+        let probe_backup_mode = probe_active_backup.as_ref().map(|_| ConnectionMode::Demo);
 
         Self {
             connection: ConnectionMode::Demo,
             connection_detail: Some("Offline Demo Mode".to_owned()),
+            live_fallback_error: false,
             snapshot,
             working,
             cached_diff,
@@ -606,6 +614,8 @@ impl AppState {
             probe_batch_index: 0,
             probe_brightness: Brightness::clamped(5),
             probe_active_backup,
+            probe_backup_mode,
+            prev_connection: None,
             verify_readback: GuiPrefs::default().verify_readback,
             skip_apply_confirm: GuiPrefs::default().skip_apply_confirm,
             pending_restore_preview: None,
@@ -623,12 +633,83 @@ impl AppState {
         let mut state = Self::new_demo();
         state.connection = ConnectionMode::Connecting;
         state.connection_detail = Some("Discovering C989M (0c45:8006)...".to_owned());
+        state.probe_active_backup = None;
+        state.probe_backup_mode = None;
+        state.prev_connection = None;
         state.busy = Some(BusyProgress {
             label: "Connecting to Cloud Nine C989M...".to_owned(),
             step: 0,
             total: 40,
         });
         state
+    }
+
+    /// Return the canonical stock factory `fn_0x26` keymap table (`640` bytes).
+    pub fn factory_fn_table() -> [u8; 640] {
+        *DeviceTables::demo_baseline().fn_layer()
+    }
+
+    /// Return the canonical stock factory `fn_0x26` binding for `slot`.
+    pub fn factory_fn_binding(slot: KeySlot) -> KeyBinding {
+        codec::read_key_binding(DeviceTables::demo_baseline().fn_layer(), slot)
+    }
+
+    /// Resolve the isolated probe recovery backup path for `mode`.
+    pub fn probe_backup_path_for(mode: ConnectionMode) -> Option<PathBuf> {
+        match mode {
+            ConnectionMode::Live => Some(probe::default_backup_path()),
+            ConnectionMode::Demo => Some(probe::demo_backup_path()),
+            ConnectionMode::Connecting | ConnectionMode::Disconnected => None,
+        }
+    }
+
+    /// Returns `true` when connected to an active Live or Demo backend.
+    pub const fn is_connected(&self) -> bool {
+        matches!(self.connection, ConnectionMode::Live | ConnectionMode::Demo)
+    }
+
+    fn preserve_staged_edits_to_undo(&mut self, reason: &str) {
+        if self.cached_diff.has_changes() {
+            self.push_undo();
+            self.push_toast(
+                ToastTone::Info,
+                "Previous staged edits saved to Undo",
+                Some(format!("{reason} — press Ctrl+Z to restore staged edits.")),
+            );
+        }
+    }
+
+    const fn is_blocked_while_busy(action: &UiAction) -> bool {
+        matches!(
+            action,
+            UiAction::CloseApplyModal
+                | UiAction::BeginPaintStroke
+                | UiAction::PaintKeyLed { .. }
+                | UiAction::PaintLightingZone { .. }
+                | UiAction::InvertLightingZone
+                | UiAction::ClearAllPerKeyLeds
+                | UiAction::SetKeyBinding { .. }
+                | UiAction::ResetLayerToDefaults(_)
+                | UiAction::SelectLightMode(_)
+                | UiAction::SetLightingColor(_)
+                | UiAction::SetLightingRainbow(_)
+                | UiAction::SetLightingBrightness(_)
+                | UiAction::SetLightingSpeed(_)
+                | UiAction::SetWheelFunc { .. }
+                | UiAction::SetWheelColor { .. }
+                | UiAction::Undo
+                | UiAction::DiscardChanges
+                | UiAction::SetVerifyReadback(_)
+                | UiAction::SetSkipApplyConfirm(_)
+                | UiAction::LoadProfileFile(_)
+                | UiAction::NewProfile { .. }
+                | UiAction::UpdateProfile(_)
+                | UiAction::DuplicateProfile { .. }
+                | UiAction::RenameProfile { .. }
+                | UiAction::DeleteProfile(_)
+                | UiAction::RequestImportProfile
+                | UiAction::SetRestoreForceAll(_)
+        )
     }
 
     /// Bind and load persisted GUI preferences from `path` (gracefully falling back to defaults if absent).
@@ -764,7 +845,35 @@ impl AppState {
         self.working = base;
         self.undo_stack.clear();
         self.last_continuous_edit = None;
+        self.live_fallback_error = false;
         self.recompute_diff();
+        self.sync_chord_mods_from_selection();
+    }
+
+    /// Sync `chord_mods` from the selected key slot's current binding on `active_layer`.
+    pub fn sync_chord_mods_from_selection(&mut self) {
+        self.chord_mods = self.selected_key_slot.map_or(0, |slot| {
+            match codec::read_key_binding(self.active_layer_table(), slot) {
+                KeyBinding::Key { mods, .. } => mods,
+                KeyBinding::Default
+                | KeyBinding::Blank
+                | KeyBinding::Mouse(_)
+                | KeyBinding::Consumer(_)
+                | KeyBinding::HostTrigger(_)
+                | KeyBinding::Raw(_) => 0,
+            }
+        });
+    }
+
+    /// Human-readable primary Apply CTA label matching current connection mode and preferences.
+    const fn apply_cta_hint(&self) -> &'static str {
+        if matches!(self.connection, ConnectionMode::Demo) {
+            "Simulate Apply"
+        } else if self.skip_apply_confirm {
+            "Apply Changes"
+        } else {
+            "Review & Apply"
+        }
     }
 
     /// Stage a vivid `UserDefine` per-key RGB showcase for `--screenshot-dir` capture (`lighting.png`).
@@ -853,12 +962,17 @@ impl AppState {
     pub fn reduce(&mut self, action: UiAction) -> Vec<AppEffect> {
         let mut effects = Vec::new();
 
+        if self.is_busy() && Self::is_blocked_while_busy(&action) {
+            return effects;
+        }
+
         match action {
             UiAction::SelectTab(tab) => {
                 self.active_tab = tab;
             }
             UiAction::SelectLayer(layer) => {
                 self.active_layer = layer;
+                self.sync_chord_mods_from_selection();
             }
             UiAction::SelectKeyPaletteTab(tab) => {
                 self.key_palette_tab = tab;
@@ -885,6 +999,7 @@ impl AppState {
             }
             UiAction::SelectKeySlot(slot) => {
                 self.selected_key_slot = slot;
+                self.sync_chord_mods_from_selection();
             }
             UiAction::SelectWheelSlot(slot) => {
                 self.selected_wheel_slot = slot;
@@ -967,35 +1082,53 @@ impl AppState {
                 }
             }
             UiAction::ResetLayerToDefaults(layer) => {
-                let table_bytes = match layer {
-                    KeyLayer::Top => self.working.top(),
-                    KeyLayer::Fn => self.working.fn_layer(),
-                };
-                let has_overrides = table_bytes[..KEYMAP_SLOTS * 4].iter().any(|&b| b != 0);
-                if has_overrides {
-                    self.push_undo();
-                    let target = match layer {
-                        KeyLayer::Top => self.working.top_mut(),
-                        KeyLayer::Fn => self.working.fn_layer_mut(),
-                    };
-                    target[..KEYMAP_SLOTS * 4].fill(0);
-                    self.recompute_diff();
-                    let cta = if self.skip_apply_confirm {
-                        "Apply Changes"
-                    } else {
-                        "Review & Apply"
-                    };
-                    self.push_toast(
-                        ToastTone::Info,
-                        format!("Staged {} reset to defaults", layer.label()),
-                        Some(format!("Click {cta} to flash to keyboard.")),
-                    );
-                } else {
-                    self.push_toast(
-                        ToastTone::Info,
-                        format!("{} is already at firmware defaults", layer.label()),
-                        None,
-                    );
+                let cta = self.apply_cta_hint();
+                match layer {
+                    KeyLayer::Top => {
+                        let has_overrides = self.working.top()[..KEYMAP_SLOTS * 4]
+                            .iter()
+                            .any(|&b| b != 0);
+                        if has_overrides {
+                            self.push_undo();
+                            self.working.top_mut()[..KEYMAP_SLOTS * 4].fill(0);
+                            self.recompute_diff();
+                            self.sync_chord_mods_from_selection();
+                            self.push_toast(
+                                ToastTone::Info,
+                                "Staged Top Layer reset to defaults",
+                                Some(format!("Click {cta} to apply staged changes.")),
+                            );
+                        } else {
+                            self.push_toast(
+                                ToastTone::Info,
+                                "Top Layer is already at firmware defaults",
+                                None,
+                            );
+                        }
+                    }
+                    KeyLayer::Fn => {
+                        let factory_fn = Self::factory_fn_table();
+                        let differs = self.working.fn_layer()[..KEYMAP_SLOTS * 4]
+                            != factory_fn[..KEYMAP_SLOTS * 4];
+                        if differs {
+                            self.push_undo();
+                            self.working.fn_layer_mut()[..KEYMAP_SLOTS * 4]
+                                .copy_from_slice(&factory_fn[..KEYMAP_SLOTS * 4]);
+                            self.recompute_diff();
+                            self.sync_chord_mods_from_selection();
+                            self.push_toast(
+                                ToastTone::Info,
+                                "Staged Fn Layer reset to factory defaults",
+                                Some(format!("Click {cta} to apply staged changes.")),
+                            );
+                        } else {
+                            self.push_toast(
+                                ToastTone::Info,
+                                "Fn Layer is already at factory defaults",
+                                None,
+                            );
+                        }
+                    }
                 }
             }
             UiAction::SelectLightMode(mode) => {
@@ -1074,6 +1207,7 @@ impl AppState {
                     self.last_continuous_edit = None;
                     self.working = prev;
                     self.recompute_diff();
+                    self.sync_chord_mods_from_selection();
                 }
             }
             UiAction::DiscardChanges => {
@@ -1081,6 +1215,7 @@ impl AppState {
                     self.push_undo();
                     self.working = self.snapshot.clone();
                     self.recompute_diff();
+                    self.sync_chord_mods_from_selection();
                     self.push_toast(ToastTone::Info, "Discarded all staged changes", None);
                 }
             }
@@ -1104,6 +1239,9 @@ impl AppState {
             }
             UiAction::NewProfile { name, description } => {
                 self.save_new_profile(&name, &description);
+            }
+            UiAction::UpdateProfile(path) => {
+                self.update_profile(&path);
             }
             UiAction::DuplicateProfile { source, new_name } => {
                 self.duplicate_profile(&source, &new_name);
@@ -1131,6 +1269,7 @@ impl AppState {
                         Some("Wait for the current transfer to complete.".to_owned()),
                     );
                 } else {
+                    self.prev_connection = Some((self.connection, self.connection_detail.clone()));
                     self.connection = ConnectionMode::Connecting;
                     self.connection_detail = Some("Connecting to C989M...".to_owned());
                     self.busy = Some(BusyProgress {
@@ -1138,7 +1277,9 @@ impl AppState {
                         step: 0,
                         total: 40,
                     });
-                    effects.push(AppEffect::Worker(WorkerCmd::ConnectLive));
+                    effects.push(AppEffect::Worker(WorkerCmd::ConnectLive {
+                        fallback_to_demo: false,
+                    }));
                 }
             }
             UiAction::SwitchToDemo => {
@@ -1163,6 +1304,15 @@ impl AppState {
                         "Transfer already running",
                         Some("Wait for the current transfer to finish.".to_owned()),
                     );
+                } else if !self.is_connected() {
+                    self.push_toast(
+                        ToastTone::Warning,
+                        "No active device connected",
+                        Some(
+                            "Reconnect to hardware or switch to Demo Mode before flashing."
+                                .to_owned(),
+                        ),
+                    );
                 } else if !self.cached_diff.has_changes() {
                     self.push_toast(ToastTone::Info, "No staged changes to flash", None);
                 } else {
@@ -1174,8 +1324,13 @@ impl AppState {
                         .map(|t| usize::from(t.spec().chunks))
                         .sum::<usize>()
                         .max(1);
+                    let busy_label = if self.connection == ConnectionMode::Demo {
+                        "Simulating apply in Demo Mode...".to_owned()
+                    } else {
+                        "Flashing changed tables...".to_owned()
+                    };
                     self.busy = Some(BusyProgress {
-                        label: "Flashing changed tables...".to_owned(),
+                        label: busy_label,
                         step: 0,
                         total: total_chunks,
                     });
@@ -1187,7 +1342,13 @@ impl AppState {
                 }
             }
             UiAction::RequestBackupAll => {
-                if !self.is_busy() {
+                if self.connection != ConnectionMode::Live {
+                    self.push_toast(
+                        ToastTone::Warning,
+                        "Live Hardware required for backup",
+                        Some("Connect Live Hardware to back up your keyboard.".to_owned()),
+                    );
+                } else if !self.is_busy() {
                     effects.push(AppEffect::OpenBackupDirDialog);
                 }
             }
@@ -1249,13 +1410,26 @@ impl AppState {
             }
             UiAction::LightProbeBatch => {
                 if !self.is_busy() {
+                    let Some(default_path) = Self::probe_backup_path_for(self.connection) else {
+                        self.push_toast(
+                            ToastTone::Warning,
+                            "No active device connected",
+                            Some(
+                                "Connect to Live Hardware or Demo Mode to run the LED Tester."
+                                    .to_owned(),
+                            ),
+                        );
+                        return effects;
+                    };
                     match probe::build_probe_batches(self.probe_group, 6, false) {
                         Ok(batches) => {
                             if let Some(batch) = batches.get(self.probe_batch_index).cloned() {
-                                let backup_path = self
-                                    .probe_active_backup
-                                    .clone()
-                                    .unwrap_or_else(probe::default_backup_path);
+                                let backup_path = if self.probe_backup_mode == Some(self.connection)
+                                {
+                                    self.probe_active_backup.clone().unwrap_or(default_path)
+                                } else {
+                                    default_path
+                                };
                                 self.busy = Some(BusyProgress {
                                     label: format!(
                                         "Lighting LED test batch {}/{}...",
@@ -1268,6 +1442,7 @@ impl AppState {
                                     batch,
                                     brightness: self.probe_brightness,
                                     backup_path,
+                                    expected_mode: self.connection,
                                 }));
                             } else {
                                 self.push_toast(
@@ -1289,16 +1464,44 @@ impl AppState {
             }
             UiAction::RestoreProbeLighting => {
                 if !self.is_busy() {
-                    let backup_path = self
-                        .probe_active_backup
-                        .clone()
-                        .unwrap_or_else(probe::default_backup_path);
+                    let Some(default_path) = Self::probe_backup_path_for(self.connection) else {
+                        self.push_toast(
+                            ToastTone::Warning,
+                            "No active device connected",
+                            Some(
+                                "Connect to Live Hardware or Demo Mode before restoring lighting."
+                                    .to_owned(),
+                            ),
+                        );
+                        return effects;
+                    };
+                    if let Some(backup_mode) = self.probe_backup_mode
+                        && backup_mode != self.connection
+                    {
+                        self.push_toast(
+                            ToastTone::Error,
+                            "Probe Restore Blocked",
+                            Some(format!(
+                                "Active recovery backup belongs to {backup_mode:?}, not {:?}.",
+                                self.connection
+                            )),
+                        );
+                        return effects;
+                    }
+                    let backup_path = if self.probe_backup_mode == Some(self.connection) {
+                        self.probe_active_backup.clone().unwrap_or(default_path)
+                    } else {
+                        default_path
+                    };
                     self.busy = Some(BusyProgress {
                         label: "Restoring original lighting...".to_owned(),
                         step: 0,
                         total: 2,
                     });
-                    effects.push(AppEffect::Worker(WorkerCmd::ProbeRestore { backup_path }));
+                    effects.push(AppEffect::Worker(WorkerCmd::ProbeRestore {
+                        backup_path,
+                        expected_mode: self.connection,
+                    }));
                 }
             }
             UiAction::RunDiagnostics => {
@@ -1328,13 +1531,22 @@ impl AppState {
                 tables,
             } => {
                 self.busy = None;
+                self.prev_connection = None;
                 self.connection = mode;
+                self.live_fallback_error = mode == ConnectionMode::Demo
+                    && detail
+                        .as_deref()
+                        .is_some_and(|d| d.starts_with("Demo Mode ("));
                 self.connection_detail = detail;
+                let mode_backup = Self::probe_backup_path_for(mode).filter(|p| p.is_file());
+                self.probe_backup_mode = mode_backup.as_ref().map(|_| mode);
+                self.probe_active_backup = mode_backup;
+                self.preserve_staged_edits_to_undo("Loaded device tables");
                 self.snapshot = tables.clone();
                 self.working = tables;
-                self.undo_stack.clear();
                 self.last_continuous_edit = None;
                 self.recompute_diff();
+                self.sync_chord_mods_from_selection();
                 if let Ok(rec) = codec::read_active_lighting(self.working.lighting())
                     && rec.color != Rgb::OFF
                 {
@@ -1343,6 +1555,7 @@ impl AppState {
             }
             WorkerEvent::Disconnected { detail } => {
                 self.busy = None;
+                self.prev_connection = None;
                 self.connection = ConnectionMode::Disconnected;
                 self.connection_detail = Some(detail.clone());
                 // Preserve staged `working` tables and `undo_stack` so user edits are never lost.
@@ -1367,6 +1580,25 @@ impl AppState {
 
                 if written.is_empty() {
                     self.push_toast(ToastTone::Info, "Device already matched workspace", None);
+                } else if self.connection == ConnectionMode::Demo {
+                    let written_names: Vec<&str> = written.iter().map(|t| t.name()).collect();
+                    let detail = if skipped.is_empty() {
+                        format!("Simulated: {}", written_names.join(", "))
+                    } else {
+                        format!(
+                            "Simulated: {} ({} unchanged skipped)",
+                            written_names.join(", "),
+                            skipped.len()
+                        )
+                    };
+                    self.push_toast(
+                        ToastTone::Info,
+                        format!(
+                            "Simulated apply of {} table(s) (Demo Mode — no hardware written)",
+                            written.len()
+                        ),
+                        Some(detail),
+                    );
                 } else {
                     let written_names: Vec<&str> = written.iter().map(|t| t.name()).collect();
                     let detail = if skipped.is_empty() {
@@ -1384,6 +1616,33 @@ impl AppState {
                         Some(detail),
                     );
                 }
+            }
+            WorkerEvent::PartialApplied {
+                written,
+                tables,
+                title,
+                detail,
+                disconnected,
+            } => {
+                self.busy = None;
+                if disconnected {
+                    self.prev_connection = None;
+                    self.connection = ConnectionMode::Disconnected;
+                    self.connection_detail = Some(detail.clone());
+                }
+                // Update authoritative snapshot to every table that actually committed,
+                // while keeping `working` intact so un-flashed tables remain Pending.
+                self.snapshot = tables;
+                self.recompute_diff();
+                let written_names: Vec<&str> = written.iter().map(|t| t.name()).collect();
+                self.push_toast(
+                    ToastTone::Error,
+                    title,
+                    Some(format!(
+                        "Committed [{}] before error: {detail}",
+                        written_names.join(", ")
+                    )),
+                );
             }
             WorkerEvent::BackupSaved { dir, files, tables } => {
                 self.busy = None;
@@ -1403,9 +1662,9 @@ impl AppState {
                 self.busy = None;
                 self.pending_restore_preview = None;
                 self.pending_restore_force_all = false;
+                self.preserve_staged_edits_to_undo("Backup restored");
                 self.snapshot = tables.clone();
                 self.working = tables;
-                self.undo_stack.clear();
                 self.last_continuous_edit = None;
                 self.recompute_diff();
 
@@ -1422,14 +1681,29 @@ impl AppState {
                 );
             }
             WorkerEvent::ProbeLit {
+                mode,
                 backup_path,
                 batch_index,
                 lighting,
             } => {
                 self.busy = None;
                 self.probe_active_backup = Some(backup_path.clone());
-                let _ = self.snapshot.set_table(TableId::Lighting, &lighting);
-                let _ = self.working.set_table(TableId::Lighting, &lighting);
+                self.probe_backup_mode = Some(mode);
+                self.preserve_staged_edits_to_undo("LED Tester batch activated");
+                if let Err(err) = self.snapshot.set_table(TableId::Lighting, &lighting) {
+                    self.push_toast(
+                        ToastTone::Error,
+                        "Failed to sync probe lighting snapshot",
+                        Some(err.to_string()),
+                    );
+                }
+                if let Err(err) = self.working.set_table(TableId::Lighting, &lighting) {
+                    self.push_toast(
+                        ToastTone::Error,
+                        "Failed to sync probe lighting workspace",
+                        Some(err.to_string()),
+                    );
+                }
                 self.recompute_diff();
                 self.push_toast(
                     ToastTone::Info,
@@ -1440,8 +1714,22 @@ impl AppState {
             WorkerEvent::ProbeRestored { wrote, lighting } => {
                 self.busy = None;
                 self.probe_active_backup = None;
-                let _ = self.snapshot.set_table(TableId::Lighting, &lighting);
-                let _ = self.working.set_table(TableId::Lighting, &lighting);
+                self.probe_backup_mode = None;
+                self.preserve_staged_edits_to_undo("Original lighting restored");
+                if let Err(err) = self.snapshot.set_table(TableId::Lighting, &lighting) {
+                    self.push_toast(
+                        ToastTone::Error,
+                        "Failed to sync restored lighting snapshot",
+                        Some(err.to_string()),
+                    );
+                }
+                if let Err(err) = self.working.set_table(TableId::Lighting, &lighting) {
+                    self.push_toast(
+                        ToastTone::Error,
+                        "Failed to sync restored lighting workspace",
+                        Some(err.to_string()),
+                    );
+                }
                 self.recompute_diff();
                 let msg = if wrote {
                     "Restored original lighting"
@@ -1455,36 +1743,65 @@ impl AppState {
             }
             WorkerEvent::Dialog(result) => match result {
                 DialogResult::ImportProfile(path) => {
-                    self.load_profile_from_path(&path);
+                    if self.is_busy() {
+                        self.push_toast(
+                            ToastTone::Warning,
+                            "Import skipped while transfer is running",
+                            None,
+                        );
+                    } else {
+                        self.import_profile_from_path(&path);
+                    }
                 }
                 DialogResult::ExportProfile { path, format } => {
                     self.export_profile_to_path(&path, format);
                 }
                 DialogResult::BackupDir(dir) => {
-                    self.busy = Some(BusyProgress {
-                        label: "Backing up all 5 tables...".to_owned(),
-                        step: 0,
-                        total: 40,
-                    });
-                    effects.push(AppEffect::Worker(WorkerCmd::BackupAll { dir }));
+                    if self.is_busy() {
+                        self.push_toast(
+                            ToastTone::Warning,
+                            "Backup skipped while transfer is running",
+                            None,
+                        );
+                    } else {
+                        self.busy = Some(BusyProgress {
+                            label: "Backing up all 5 tables...".to_owned(),
+                            step: 0,
+                            total: 40,
+                        });
+                        effects.push(AppEffect::Worker(WorkerCmd::BackupAll { dir }));
+                    }
                 }
                 DialogResult::RestoreSource(source) => {
-                    self.busy = Some(BusyProgress {
-                        label: "Validating backup files...".to_owned(),
-                        step: 0,
-                        total: 1,
-                    });
-                    effects.push(AppEffect::Worker(WorkerCmd::PreviewRestore {
-                        source,
-                        force_all: self.pending_restore_force_all,
-                    }));
+                    if self.is_busy() {
+                        self.push_toast(
+                            ToastTone::Warning,
+                            "Restore preview skipped while transfer is running",
+                            None,
+                        );
+                    } else {
+                        self.busy = Some(BusyProgress {
+                            label: "Validating backup files...".to_owned(),
+                            step: 0,
+                            total: 1,
+                        });
+                        effects.push(AppEffect::Worker(WorkerCmd::PreviewRestore {
+                            source,
+                            force_all: self.pending_restore_force_all,
+                        }));
+                    }
                 }
                 DialogResult::Cancelled => {}
             },
             WorkerEvent::Error { title, detail } => {
                 self.busy = None;
                 if self.connection == ConnectionMode::Connecting {
-                    self.connection = ConnectionMode::Disconnected;
+                    if let Some((prev_mode, prev_detail)) = self.prev_connection.take() {
+                        self.connection = prev_mode;
+                        self.connection_detail = prev_detail;
+                    } else {
+                        self.connection = ConnectionMode::Disconnected;
+                    }
                 }
                 self.push_toast(ToastTone::Error, title, Some(detail));
             }
@@ -1519,6 +1836,7 @@ impl AppState {
                 self.working = updated;
                 self.active_profile_path = Some(path.to_path_buf());
                 self.recompute_diff();
+                self.sync_chord_mods_from_selection();
                 let name = plan
                     .profile
                     .meta
@@ -1530,21 +1848,151 @@ impl AppState {
                             .unwrap_or("profile")
                             .to_owned()
                     });
-                let cta = if self.skip_apply_confirm {
-                    "Apply Changes"
-                } else {
-                    "Review & Apply"
-                };
+                let cta = self.apply_cta_hint();
                 self.push_toast(
                     ToastTone::Success,
                     format!("Loaded profile '{name}'"),
-                    Some(format!("Staged in workspace — click {cta} to flash.")),
+                    Some(format!("Staged in workspace — click {cta} to apply.")),
                 );
             }
             Err(err) => {
                 self.push_toast(
                     ToastTone::Error,
                     "Failed to load profile",
+                    Some(err.to_string()),
+                );
+            }
+        }
+    }
+
+    fn import_profile_from_path(&mut self, path: &Path) {
+        match profile::load_profile(path, None)
+            .and_then(|prof| profile::apply_profile_to_tables(&self.working, &prof))
+        {
+            Ok((updated, plan)) => {
+                self.push_undo();
+                self.working = updated;
+                self.recompute_diff();
+                self.sync_chord_mods_from_selection();
+
+                let name = plan
+                    .profile
+                    .meta
+                    .as_ref()
+                    .and_then(|m| m.name.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map_or_else(
+                        || {
+                            path.file_stem()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("imported-profile")
+                                .to_owned()
+                        },
+                        ToOwned::to_owned,
+                    );
+
+                let fmt = ProfileFormat::from_path(path).unwrap_or(ProfileFormat::Toml);
+                let saved_to_library = match self.profile_library() {
+                    Ok(lib) if lib.contains_path(path) => {
+                        self.active_profile_path = Some(path.to_path_buf());
+                        self.refresh_profiles_inner(false);
+                        false
+                    }
+                    Ok(lib) => match lib.save_unique(&name, &plan.profile, fmt) {
+                        Ok(saved_path) => {
+                            self.active_profile_path = Some(saved_path);
+                            self.refresh_profiles_inner(false);
+                            true
+                        }
+                        Err(err) => {
+                            self.active_profile_path = Some(path.to_path_buf());
+                            self.push_toast(
+                                ToastTone::Warning,
+                                "Imported to workspace, but could not save library copy",
+                                Some(err.to_string()),
+                            );
+                            false
+                        }
+                    },
+                    Err(_) => {
+                        self.active_profile_path = Some(path.to_path_buf());
+                        false
+                    }
+                };
+
+                let cta = self.apply_cta_hint();
+                let detail = if saved_to_library {
+                    format!("Saved copy to Profile Library & staged — click {cta} to apply.")
+                } else {
+                    format!("Staged in workspace — click {cta} to apply.")
+                };
+                self.push_toast(
+                    ToastTone::Success,
+                    format!("Imported profile '{name}'"),
+                    Some(detail),
+                );
+            }
+            Err(err) => {
+                self.push_toast(
+                    ToastTone::Error,
+                    "Failed to import profile",
+                    Some(err.to_string()),
+                );
+            }
+        }
+    }
+
+    fn update_profile(&mut self, path: &Path) {
+        let existing_entry = self.profiles.iter().find(|e| e.path == path);
+        let fallback_name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("profile")
+            .to_owned();
+
+        let meta = existing_entry.map_or_else(
+            || {
+                let loaded_meta = profile::load_profile(path, None).ok().and_then(|p| p.meta);
+                let name = loaded_meta
+                    .as_ref()
+                    .and_then(|m| m.name.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map_or(fallback_name, ToOwned::to_owned);
+                let description = loaded_meta.and_then(|m| m.description);
+                ProfileMeta {
+                    name: Some(name),
+                    description,
+                }
+            },
+            |entry| ProfileMeta {
+                name: Some(entry.name.clone()),
+                description: entry.description.clone(),
+            },
+        );
+        let display_name = meta.name.clone().unwrap_or_else(|| "profile".to_owned());
+
+        let result = self.profile_library().and_then(|lib| {
+            let exported = profile::export_profile(&self.working, Some(meta), None)?;
+            lib.save_overwrite(path, &exported)
+        });
+
+        match result {
+            Ok(saved_path) => {
+                self.active_profile_path = Some(saved_path.clone());
+                self.refresh_profiles_inner(false);
+                self.push_toast(
+                    ToastTone::Success,
+                    format!("Updated profile '{display_name}'"),
+                    Some(saved_path.display().to_string()),
+                );
+            }
+            Err(err) => {
+                self.push_toast(
+                    ToastTone::Error,
+                    "Failed to update profile",
                     Some(err.to_string()),
                 );
             }
@@ -1997,5 +2445,402 @@ mod tests {
         assert!(reloaded2.verify_readback);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn probe_backup_isolated_between_demo_and_live_modes() {
+        let mut state = AppState::new_demo();
+        assert_eq!(state.connection, ConnectionMode::Demo);
+
+        // Lighting probe in Demo mode emits ProbeLight with demo backup path & Demo mode.
+        let effects = state.reduce(UiAction::LightProbeBatch);
+        assert_eq!(effects.len(), 1);
+        match &effects[0] {
+            AppEffect::Worker(WorkerCmd::ProbeLight {
+                backup_path,
+                expected_mode,
+                ..
+            }) => {
+                assert_eq!(*expected_mode, ConnectionMode::Demo);
+                assert_eq!(backup_path, &probe::demo_backup_path());
+            }
+            other => panic!("expected ProbeLight, got {other:?}"),
+        }
+
+        // Simulate ProbeLit in Demo mode.
+        let demo_backup = probe::demo_backup_path();
+        let _ = state.apply_worker_event(WorkerEvent::ProbeLit {
+            mode: ConnectionMode::Demo,
+            backup_path: demo_backup.clone(),
+            batch_index: 1,
+            lighting: state.working.lighting().to_vec(),
+        });
+        assert_eq!(state.probe_active_backup.as_ref(), Some(&demo_backup));
+        assert_eq!(state.probe_backup_mode, Some(ConnectionMode::Demo));
+
+        // Switching to Live refreshes backup state to Live mode (never carries Demo backup into Live!).
+        let _ = state.apply_worker_event(WorkerEvent::Connected {
+            mode: ConnectionMode::Live,
+            detail: Some("/dev/hidraw0".to_owned()),
+            tables: DeviceTables::demo_baseline(),
+        });
+        assert_ne!(state.probe_active_backup.as_ref(), Some(&demo_backup));
+        if state.probe_active_backup.is_some() {
+            assert_eq!(state.probe_backup_mode, Some(ConnectionMode::Live));
+        }
+
+        // Even if a mismatched backup mode were somehow present, RestoreProbeLighting refuses it.
+        state.probe_active_backup = Some(demo_backup);
+        state.probe_backup_mode = Some(ConnectionMode::Demo);
+        let blocked = state.reduce(UiAction::RestoreProbeLighting);
+        assert!(blocked.is_empty());
+        assert!(!state.is_busy());
+        assert!(
+            state
+                .toasts
+                .last()
+                .is_some_and(|t| t.title.contains("Blocked"))
+        );
+    }
+
+    #[test]
+    fn reconnect_failure_restores_previous_connection_and_gates_apply_when_disconnected() {
+        let mut state = AppState::new_demo();
+        assert_eq!(state.connection, ConnectionMode::Demo);
+
+        // User-initiated ConnectLive must pass fallback_to_demo=false and save previous mode.
+        let effects = state.reduce(UiAction::ConnectLive);
+        assert_eq!(state.connection, ConnectionMode::Connecting);
+        assert!(matches!(
+            effects.as_slice(),
+            [AppEffect::Worker(WorkerCmd::ConnectLive {
+                fallback_to_demo: false
+            })]
+        ));
+
+        // When worker returns Error, UI restores Demo instead of desyncing to Disconnected.
+        let _ = state.apply_worker_event(WorkerEvent::Error {
+            title: "Live Hardware Unavailable".to_owned(),
+            detail: "not found".to_owned(),
+        });
+        assert_eq!(state.connection, ConnectionMode::Demo);
+        assert!(!state.is_busy());
+
+        // When actually Disconnected, ApplyStagedChanges is refused.
+        let m1 = KeySlot::new(17).unwrap();
+        state.reduce(UiAction::SetKeyBinding {
+            layer: KeyLayer::Top,
+            slot: m1,
+            binding: KeyBinding::Blank,
+        });
+        let _ = state.apply_worker_event(WorkerEvent::Disconnected {
+            detail: "unplugged".to_owned(),
+        });
+        let blocked = state.reduce(UiAction::ApplyStagedChanges {
+            verify_readback: true,
+        });
+        assert!(blocked.is_empty());
+        assert!(!state.is_busy());
+    }
+
+    #[test]
+    fn staged_edits_saved_to_undo_on_connected_restored_and_probe_events() {
+        let mut state = AppState::new_demo();
+        let m1 = KeySlot::new(17).unwrap();
+        let edited_binding = KeyBinding::parse("ctrl+shift+t").unwrap();
+        state.reduce(UiAction::SetKeyBinding {
+            layer: KeyLayer::Top,
+            slot: m1,
+            binding: edited_binding,
+        });
+        assert!(state.cached_diff.has_changes());
+
+        // Connected preserves staged working tables in undo_stack rather than wiping them.
+        let _ = state.apply_worker_event(WorkerEvent::Connected {
+            mode: ConnectionMode::Demo,
+            detail: Some("Re-read".to_owned()),
+            tables: DeviceTables::demo_baseline(),
+        });
+        assert!(!state.cached_diff.has_changes());
+        assert!(state.can_undo());
+        assert!(
+            state
+                .toasts
+                .iter()
+                .any(|t| t.title.contains("saved to Undo"))
+        );
+
+        // Pressing Undo recovers the staged Top edit!
+        state.reduce(UiAction::Undo);
+        assert!(state.cached_diff.has_changes());
+        assert_eq!(
+            codec::read_key_binding(state.working.top(), m1),
+            edited_binding
+        );
+
+        // ProbeLit also saves staged edits into Undo before syncing lighting.
+        let _ = state.apply_worker_event(WorkerEvent::ProbeLit {
+            mode: ConnectionMode::Demo,
+            backup_path: probe::demo_backup_path(),
+            batch_index: 1,
+            lighting: DeviceTables::demo_baseline().lighting().to_vec(),
+        });
+        assert!(state.can_undo());
+    }
+
+    #[test]
+    fn mutating_actions_and_import_are_busy_gated_and_partial_apply_updates_snapshot() {
+        let mut state = AppState::new_demo();
+        let m1 = KeySlot::new(17).unwrap();
+        let ws1 = WheelSlotIndex::from_one_based(1).unwrap();
+
+        state.reduce(UiAction::SetKeyBinding {
+            layer: KeyLayer::Top,
+            slot: m1,
+            binding: KeyBinding::Blank,
+        });
+        state.reduce(UiAction::SetWheelFunc {
+            slot: ws1,
+            func: WheelFunc::Brightness,
+        });
+        state.reduce(UiAction::OpenApplyModal);
+        assert!(state.show_apply_modal);
+
+        // Start Apply -> busy
+        let effects = state.reduce(UiAction::ApplyStagedChanges {
+            verify_readback: true,
+        });
+        assert!(state.is_busy());
+        assert_eq!(effects.len(), 1);
+
+        // Mutating actions & CloseApplyModal are ignored while busy
+        let working_snapshot = state.working.clone();
+        state.reduce(UiAction::CloseApplyModal);
+        assert!(state.show_apply_modal);
+        state.reduce(UiAction::SetKeyBinding {
+            layer: KeyLayer::Top,
+            slot: m1,
+            binding: KeyBinding::Default,
+        });
+        state.reduce(UiAction::Undo);
+        state.reduce(UiAction::DiscardChanges);
+        assert_eq!(state.working, working_snapshot);
+
+        // Late ImportProfile dialog is skipped while busy
+        let _ = state.apply_worker_event(WorkerEvent::Dialog(DialogResult::ImportProfile(
+            PathBuf::from("/nonexistent.toml"),
+        )));
+        assert_eq!(state.working, working_snapshot);
+
+        // PartialApplied updates snapshot for Top (committed) while keeping Wheel pending in working!
+        let mut partial_tables = state.snapshot.clone();
+        partial_tables
+            .set_table(TableId::Top, state.working.top())
+            .unwrap();
+        let _ = state.apply_worker_event(WorkerEvent::PartialApplied {
+            written: vec![TableId::Top],
+            tables: partial_tables,
+            title: "Flash Failed (wheel)".to_owned(),
+            detail: "checksum mismatch".to_owned(),
+            disconnected: false,
+        });
+
+        assert!(!state.is_busy());
+        assert_eq!(state.connection, ConnectionMode::Demo);
+        assert_eq!(state.cached_diff.changed_tables(), vec![TableId::Wheel]);
+        assert_eq!(
+            codec::read_key_binding(state.snapshot.top(), m1),
+            KeyBinding::Blank
+        );
+    }
+
+    #[test]
+    fn new_profile_does_not_overwrite_existing_profile_on_stem_collision() {
+        let lib_dir = temp_dir("new-profile-collision");
+        let mut state = AppState::new_demo().with_profile_library_dir(lib_dir.clone());
+
+        state.reduce(UiAction::NewProfile {
+            name: "Work".to_owned(),
+            description: "Original".to_owned(),
+        });
+        assert_eq!(state.profiles.len(), 1);
+
+        // Attempting to create "Work!" (same sanitized stem "Work") must fail instead of clobbering
+        state.reduce(UiAction::NewProfile {
+            name: "Work!".to_owned(),
+            description: "Clobber attempt".to_owned(),
+        });
+        assert_eq!(state.profiles.len(), 1);
+        assert_eq!(state.profiles[0].description.as_deref(), Some("Original"));
+        assert!(
+            state
+                .toasts
+                .last()
+                .is_some_and(|t| t.tone == ToastTone::Error)
+        );
+
+        let _ = std::fs::remove_dir_all(&lib_dir);
+    }
+
+    #[test]
+    fn demo_apply_toast_and_backup_guard_are_honest() {
+        let mut state = AppState::new_demo();
+        assert_eq!(state.connection, ConnectionMode::Demo);
+
+        // Backup is disabled in Demo Mode
+        let effects = state.reduce(UiAction::RequestBackupAll);
+        assert!(effects.is_empty());
+        assert!(state.toasts.last().is_some_and(|t| {
+            t.detail
+                .as_deref()
+                .is_some_and(|d| d.contains("Connect Live Hardware"))
+        }));
+
+        // Demo Mode Applied event reports simulated apply (no hardware written)
+        let _ = state.apply_worker_event(WorkerEvent::Applied {
+            written: vec![TableId::Top],
+            skipped: vec![
+                TableId::Lighting,
+                TableId::Settings,
+                TableId::Wheel,
+                TableId::Fn,
+            ],
+            tables: state.working.clone(),
+        });
+        assert!(state.toasts.last().is_some_and(|t| {
+            t.title == "Simulated apply of 1 table(s) (Demo Mode — no hardware written)"
+        }));
+
+        // Live Mode allows backup dialog and reports hardware apply
+        state.connection = ConnectionMode::Live;
+        let live_backup = state.reduce(UiAction::RequestBackupAll);
+        assert!(matches!(
+            live_backup.as_slice(),
+            [AppEffect::OpenBackupDirDialog]
+        ));
+
+        let _ = state.apply_worker_event(WorkerEvent::Applied {
+            written: vec![TableId::Top],
+            skipped: Vec::new(),
+            tables: state.working.clone(),
+        });
+        assert!(
+            state
+                .toasts
+                .last()
+                .is_some_and(|t| t.title == "Applied 1 table(s) to keyboard")
+        );
+    }
+
+    #[test]
+    fn chord_mods_sync_on_slot_and_layer_switch_and_fn_reset_preserves_factory() {
+        let mut state = AppState::new_demo();
+        let m1 = KeySlot::new(17).unwrap();
+        let m2 = KeySlot::new(35).unwrap();
+
+        // Bind M1 on Top to Ctrl+Shift+T (mods = 0x03)
+        state.reduce(UiAction::SetKeyBinding {
+            layer: KeyLayer::Top,
+            slot: m1,
+            binding: KeyBinding::parse("ctrl+shift+t").unwrap(),
+        });
+
+        // Selecting M1 syncs chord_mods to 0x03; selecting M2 (plain f14) resets chord_mods to 0
+        state.reduce(UiAction::SelectKeySlot(Some(m1)));
+        assert_eq!(state.chord_mods, 0x03);
+        state.reduce(UiAction::SelectKeySlot(Some(m2)));
+        assert_eq!(state.chord_mods, 0);
+
+        // Select M1 again (0x03), then switch to Fn layer (where M1 is Blank) -> chord_mods becomes 0
+        state.reduce(UiAction::SelectKeySlot(Some(m1)));
+        assert_eq!(state.chord_mods, 0x03);
+        state.reduce(UiAction::SelectLayer(KeyLayer::Fn));
+        assert_eq!(state.chord_mods, 0);
+
+        // Mutate a factory Fn media key (F2 -> consumer:0x00cd), then ResetLayerToDefaults(Fn)
+        let factory_fn = AppState::factory_fn_table();
+        let f2 = c989m_core::keymap::resolve_key_slot("F2").unwrap();
+        let expected_f2 = AppState::factory_fn_binding(f2);
+        assert_eq!(expected_f2, KeyBinding::Consumer(0x00CD));
+
+        state.reduce(UiAction::SetKeyBinding {
+            layer: KeyLayer::Fn,
+            slot: f2,
+            binding: KeyBinding::Default,
+        });
+        assert_eq!(
+            codec::read_key_binding(state.working.fn_layer(), f2),
+            KeyBinding::Default
+        );
+
+        state.reduce(UiAction::ResetLayerToDefaults(KeyLayer::Fn));
+        assert_eq!(
+            state.working.fn_layer()[..KEYMAP_SLOTS * 4],
+            factory_fn[..KEYMAP_SLOTS * 4]
+        );
+        assert_eq!(
+            codec::read_key_binding(state.working.fn_layer(), f2),
+            KeyBinding::Consumer(0x00CD)
+        );
+    }
+
+    #[test]
+    fn update_profile_overwrites_and_import_saves_copy_into_library() {
+        let lib_dir = temp_dir("update-import-lib");
+        let ext_dir = temp_dir("update-import-ext");
+        let mut state = AppState::new_demo().with_profile_library_dir(lib_dir.clone());
+
+        // Save initial profile "Daily"
+        state.reduce(UiAction::NewProfile {
+            name: "Daily".to_owned(),
+            description: "My daily board".to_owned(),
+        });
+        assert_eq!(state.profiles.len(), 1);
+        let daily_path = state.profiles[0].path.clone();
+
+        // Edit workspace and Update "Daily" in place
+        let ws1 = WheelSlotIndex::from_one_based(1).unwrap();
+        state.reduce(UiAction::SetWheelFunc {
+            slot: ws1,
+            func: WheelFunc::HorizontalScroll,
+        });
+        state.reduce(UiAction::UpdateProfile(daily_path.clone()));
+        assert_eq!(state.profiles.len(), 1);
+        assert_eq!(
+            state.profiles[0].description.as_deref(),
+            Some("My daily board")
+        );
+
+        // Discard and reload Daily -> has updated wheel func
+        state.reduce(UiAction::DiscardChanges);
+        state.reduce(UiAction::LoadProfileFile(daily_path));
+        assert_eq!(
+            codec::read_wheel_slot(state.working.wheel(), ws1)
+                .unwrap()
+                .func,
+            WheelFunc::HorizontalScroll
+        );
+
+        // Import an external profile whose name collides with "Daily" -> auto-suffixed copy in library
+        let ext_file = ext_dir.join("external.toml");
+        std::fs::write(
+            &ext_file,
+            "[meta]\nname = \"Daily\"\n[wheel.2]\nfunc = \"backlight\"\ncolor = \"#22d3ee\"\n",
+        )
+        .unwrap();
+
+        let _ =
+            state.apply_worker_event(WorkerEvent::Dialog(DialogResult::ImportProfile(ext_file)));
+        assert_eq!(state.profiles.len(), 2);
+        let ws2 = WheelSlotIndex::from_one_based(2).unwrap();
+        assert_eq!(
+            codec::read_wheel_slot(state.working.wheel(), ws2)
+                .unwrap()
+                .func,
+            WheelFunc::KeyboardBacklight
+        );
+
+        let _ = std::fs::remove_dir_all(&lib_dir);
+        let _ = std::fs::remove_dir_all(&ext_dir);
     }
 }

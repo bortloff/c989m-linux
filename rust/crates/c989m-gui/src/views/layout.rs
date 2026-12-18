@@ -13,11 +13,23 @@ use crate::widgets::keyboard_canvas::{CanvasMode, show_keyboard_canvas};
 
 const CONSUMER_HEX_INPUT_ID: &str = "layout_consumer_hex_input";
 
-const CHORD_MODIFIERS: [(u8, &str); 4] = [
+const CHORD_MODIFIERS: [(u8, &str); 5] = [
     (0x01, "Ctrl"),
     (0x02, "Shift"),
     (0x04, "Alt"),
     (0x08, "Super"),
+    (0x40, "RAlt"),
+];
+
+const ALL_CHORD_MOD_LABELS: [(u8, &str); 8] = [
+    (0x01, "Ctrl"),
+    (0x02, "Shift"),
+    (0x04, "Alt"),
+    (0x08, "Super"),
+    (0x10, "RCtrl"),
+    (0x20, "RShift"),
+    (0x40, "RAlt"),
+    (0x80, "RSuper"),
 ];
 
 const ALPHA_KEYS: [(&str, u8); 26] = [
@@ -193,6 +205,8 @@ pub fn show(ui: &mut egui::Ui, state: &AppState) -> Vec<UiAction> {
         .id_salt("layout_inspector_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            let usable_w = (ui.available_width() - 8.0).max(280.0);
+            ui.set_max_width(usable_w);
             show_key_inspector_card(ui, state, &mut actions);
         });
 
@@ -316,6 +330,18 @@ fn show_key_inspector_card(ui: &mut egui::Ui, state: &AppState, actions: &mut Ve
             }
         });
 
+        if state.key_palette_tab == KeyPaletteTab::Standard && state.chord_mods != 0 {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!(
+                    "Next click assigns: {} + …",
+                    format_chord_mods(state.chord_mods)
+                ))
+                .font(theme::font_mono(11.5))
+                .color(theme::ACCENT_CYAN),
+            );
+        }
+
         ui.add_space(8.0);
 
         let assignable_slot = selected_slot.filter(|&s| !is_locked_slot(s));
@@ -401,10 +427,21 @@ fn show_selected_key_actions(
     current_binding: Option<KeyBinding>,
     actions: &mut Vec<UiAction>,
 ) {
-    ui.horizontal_wrapped(|ui| {
+    let default_binding = selected_slot.map(|slot| match state.active_layer {
+        KeyLayer::Top => KeyBinding::Default,
+        KeyLayer::Fn => AppState::factory_fn_binding(slot),
+    });
+
+    ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
-        let can_default =
-            selected_slot.is_some() && !locked && current_binding != Some(KeyBinding::Default);
+        let can_default = selected_slot.is_some()
+            && !locked
+            && default_binding.is_some()
+            && current_binding != default_binding;
+        let reset_tooltip = match state.active_layer {
+            KeyLayer::Top => "Restore this key to its firmware default on Top Layer",
+            KeyLayer::Fn => "Restore this key to its factory Fn Layer binding",
+        };
         if pill_button(
             ui,
             "Reset to Default",
@@ -412,19 +449,22 @@ fn show_selected_key_actions(
             false,
             can_default,
         )
+        .on_hover_text(reset_tooltip)
         .clicked()
-            && let Some(slot) = selected_slot
+            && let (Some(slot), Some(binding)) = (selected_slot, default_binding)
         {
             actions.push(UiAction::SetKeyBinding {
                 layer: state.active_layer,
                 slot,
-                binding: KeyBinding::Default,
+                binding,
             });
         }
 
         let can_blank =
             selected_slot.is_some() && !locked && current_binding != Some(KeyBinding::Blank);
-        if pill_button(ui, "Set Blank", PillStyle::Secondary, false, can_blank).clicked()
+        if pill_button(ui, "Set Blank", PillStyle::Secondary, false, can_blank)
+            .on_hover_text("Disable this key on the active layer (writes Blank 05 03 00 00)")
+            .clicked()
             && let Some(slot) = selected_slot
         {
             actions.push(UiAction::SetKeyBinding {
@@ -434,19 +474,33 @@ fn show_selected_key_actions(
             });
         }
 
-        let clear_label = match state.active_layer {
-            KeyLayer::Top => "Clear Top Layer",
-            KeyLayer::Fn => "Clear Fn Layer",
-        };
-        if pill_button(ui, clear_label, PillStyle::Danger, false, true)
-            .on_hover_text(
-                "Stage firmware defaults (00000000) across all 159 slots in this layer (review before flashing)",
-            )
-            .clicked()
-        {
-            actions.push(UiAction::ResetLayerToDefaults(state.active_layer));
-        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let (clear_label, clear_tooltip) = match state.active_layer {
+                KeyLayer::Top => (
+                    "Clear Top Layer",
+                    "Stage firmware defaults (00000000) across all 159 slots in Top Layer (review before flashing)",
+                ),
+                KeyLayer::Fn => (
+                    "Clear Fn Layer",
+                    "Restore factory Fn defaults (F1–F5 media, PrtSc/Pause, and Blank guards) across all 159 slots (review before flashing)",
+                ),
+            };
+            if pill_button(ui, clear_label, PillStyle::Danger, false, true)
+                .on_hover_text(clear_tooltip)
+                .clicked()
+            {
+                actions.push(UiAction::ResetLayerToDefaults(state.active_layer));
+            }
+        });
     });
+}
+
+fn format_chord_mods(mods: u8) -> String {
+    let parts: Vec<&str> = ALL_CHORD_MOD_LABELS
+        .iter()
+        .filter_map(|&(bit, label)| ((mods & bit) != 0).then_some(label))
+        .collect();
+    parts.join("+")
 }
 
 fn show_standard_palette(
@@ -691,7 +745,7 @@ fn show_media_palette(
                     .font(theme::font_semibold(12.0))
                     .color(theme::TEXT_SECONDARY),
             );
-            ui.add(
+            let edit_resp = ui.add(
                 egui::TextEdit::singleline(&mut hex_buf)
                     .font(theme::font_mono(12.5))
                     .desired_width(110.0)
@@ -699,14 +753,17 @@ fn show_media_palette(
             );
             let parsed = parse_consumer_hex(&hex_buf);
             let can_assign = enabled && parsed.is_some();
-            if pill_button(
+            let pressed_enter =
+                edit_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let clicked_assign = pill_button(
                 ui,
                 "Assign Consumer Code",
                 PillStyle::PrimaryCyan,
                 false,
                 can_assign,
             )
-            .clicked()
+            .clicked();
+            if (clicked_assign || (pressed_enter && can_assign))
                 && let (Some(target_slot), Some(code)) = (slot, parsed)
             {
                 actions.push(UiAction::SetKeyBinding {

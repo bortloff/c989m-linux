@@ -25,7 +25,7 @@ pub fn section_card<R>(
         .inner_margin(Margin::same(14))
         .show(ui, |ui| {
             let inner_w = if outer_avail.is_finite() {
-                (outer_avail - 28.0).max(120.0)
+                (outer_avail - 30.0).max(120.0)
             } else {
                 ui.available_width().max(120.0)
             };
@@ -355,6 +355,19 @@ pub fn step_bar(
     max: u8,
     accent: Color32,
 ) -> Option<u8> {
+    step_bar_enabled(ui, label, value, min, max, accent, true)
+}
+
+/// Render a discrete stepped control bar that can be visually and interactively disabled.
+pub fn step_bar_enabled(
+    ui: &mut Ui,
+    label: &str,
+    value: u8,
+    min: u8,
+    max: u8,
+    accent: Color32,
+    enabled: bool,
+) -> Option<u8> {
     let mut changed = None;
     let steps = usize::from(max.saturating_sub(min)) + 1;
 
@@ -364,23 +377,41 @@ pub fn step_bar(
             ui.label(
                 RichText::new(label)
                     .font(theme::font_semibold(12.5))
-                    .color(theme::TEXT_SECONDARY),
+                    .color(if enabled {
+                        theme::TEXT_SECONDARY
+                    } else {
+                        theme::TEXT_MUTED
+                    }),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let readout = if enabled {
+                    format!("{value} / {max}")
+                } else {
+                    "N/A".to_owned()
+                };
                 ui.label(
-                    RichText::new(format!("{value} / {max}"))
+                    RichText::new(readout)
                         .font(theme::font_mono(11.5))
-                        .color(theme::TEXT_PRIMARY),
+                        .color(if enabled {
+                            theme::TEXT_PRIMARY
+                        } else {
+                            theme::TEXT_MUTED
+                        }),
                 );
             });
         });
 
         let bar_height = 22.0;
         let width = ui.available_width().max(120.0);
-        let (rect, response) =
-            ui.allocate_exact_size(vec2(width, bar_height), Sense::click_and_drag());
+        let sense = if enabled {
+            Sense::click_and_drag()
+        } else {
+            Sense::hover()
+        };
+        let (rect, response) = ui.allocate_exact_size(vec2(width, bar_height), sense);
 
-        if (response.clicked() || response.dragged())
+        if enabled
+            && (response.clicked() || response.dragged())
             && let Some(pos) = response.interact_pointer_pos()
         {
             let t = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 0.9999);
@@ -392,54 +423,72 @@ pub fn step_bar(
         }
 
         if ui.is_rect_visible(rect) {
-            let gap = 3.0;
-            let seg_w = (rect.width() - gap * (steps.saturating_sub(1) as f32)) / steps as f32;
-            for i in 0..steps {
-                let step_val = min + i as u8;
-                let seg_rect = egui::Rect::from_min_size(
-                    pos2(rect.left() + i as f32 * (seg_w + gap), rect.top()),
-                    vec2(seg_w.max(4.0), bar_height),
-                );
-                let active = step_val <= value;
-                let is_current = step_val == value;
-                let fill = if is_current {
-                    accent
-                } else if active {
-                    theme::with_alpha(accent, 110)
-                } else {
-                    theme::BG_ELEVATED
-                };
-                let stroke = if is_current {
-                    Stroke::new(1.0_f32, theme::TEXT_PRIMARY)
-                } else {
-                    Stroke::new(1.0_f32, theme::BORDER_SUBTLE)
-                };
-                ui.painter().rect(
-                    seg_rect,
-                    CornerRadius::same(4),
-                    fill,
-                    stroke,
-                    StrokeKind::Inside,
-                );
-                let fg = if is_current {
-                    theme::contrast_text_for(accent)
-                } else if active {
-                    theme::TEXT_PRIMARY
-                } else {
-                    theme::TEXT_MUTED
-                };
-                ui.painter().text(
-                    seg_rect.center(),
-                    Align2::CENTER_CENTER,
-                    step_val.to_string(),
-                    theme::font_mono(10.5),
-                    fg,
-                );
-            }
+            paint_step_bar_segments(ui.painter(), rect, steps, min, value, accent, enabled);
         }
     });
 
     changed
+}
+
+fn paint_step_bar_segments(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    steps: usize,
+    min: u8,
+    value: u8,
+    accent: Color32,
+    enabled: bool,
+) {
+    let gap = 3.0;
+    let seg_w = (rect.width() - gap * (steps.saturating_sub(1) as f32)) / steps as f32;
+    for i in 0..steps {
+        let step_val = min + i as u8;
+        let seg_rect = egui::Rect::from_min_size(
+            pos2(rect.left() + i as f32 * (seg_w + gap), rect.top()),
+            vec2(seg_w.max(4.0), rect.height()),
+        );
+        let active = step_val <= value;
+        let is_current = step_val == value;
+        let (fill, stroke, fg) = if !enabled {
+            (
+                theme::BG_PANEL,
+                Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+                theme::TEXT_MUTED,
+            )
+        } else if is_current {
+            (
+                accent,
+                Stroke::new(1.0_f32, theme::TEXT_PRIMARY),
+                theme::contrast_text_for(accent),
+            )
+        } else if active {
+            (
+                theme::with_alpha(accent, 110),
+                Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+                theme::TEXT_PRIMARY,
+            )
+        } else {
+            (
+                theme::BG_ELEVATED_HOVER,
+                Stroke::new(1.0_f32, theme::BORDER_STRONG),
+                theme::TEXT_SECONDARY,
+            )
+        };
+        painter.rect(
+            seg_rect,
+            CornerRadius::same(4),
+            fill,
+            stroke,
+            StrokeKind::Inside,
+        );
+        painter.text(
+            seg_rect.center(),
+            Align2::CENTER_CENTER,
+            step_val.to_string(),
+            theme::font_mono(10.5),
+            fg,
+        );
+    }
 }
 
 /// Render a 44×44 geometric vector-icon navigation rail button with active cyan bar.

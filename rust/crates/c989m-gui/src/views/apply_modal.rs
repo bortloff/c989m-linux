@@ -1,13 +1,13 @@
-//! Native Review & Apply modal: shows per-table `[FLASH]` / `[SKIP]` badges,
-//! semantic diff lines, read-back verification toggle, and live chunk progress.
+//! Native Review & Apply modal: shows per-table `Will flash` / `Unchanged` badges,
+//! semantic diff lines, Demo Mode simulation clarity, read-back verification toggle, and live chunk progress.
 
 use c989m_core::TableId;
 use egui::{
-    Align, Align2, Area, Color32, Context, CornerRadius, Frame, Id, Layout, Margin, Order,
+    Align, Align2, Area, Color32, Context, CornerRadius, Frame, Id, Key, Layout, Margin, Order,
     RichText, ScrollArea, Sense, Stroke, StrokeKind, Vec2, vec2,
 };
 
-use crate::state::{AppState, BusyProgress, UiAction};
+use crate::state::{AppState, BusyProgress, ConnectionMode, UiAction};
 use crate::theme::{self, IconKind};
 use crate::widgets::chrome::{
     BadgeTone, PillStyle, pill_button, pill_icon_button, status_badge, surface_card,
@@ -33,8 +33,20 @@ pub fn show(ctx: &Context, state: &AppState) -> Vec<UiAction> {
             );
         });
 
-    let card_width = (screen.width() - 48.0).clamp(440.0, 660.0);
-    let max_body_height = (screen.height() - 275.0).clamp(180.0, 420.0);
+    let card_width = (screen.width() - 48.0).clamp(440.0, 680.0);
+    let max_body_height = (screen.height() - 205.0).clamp(200.0, 500.0);
+
+    // Allow Enter to confirm apply when modal is open and no text input has focus.
+    let enter_confirm = !ctx.wants_keyboard_input()
+        && !state.is_busy()
+        && state.is_connected()
+        && state.cached_diff.has_changes()
+        && ctx.input(|i| i.key_pressed(Key::Enter));
+    if enter_confirm {
+        actions.push(UiAction::ApplyStagedChanges {
+            verify_readback: state.verify_readback,
+        });
+    }
 
     Area::new(Id::new("apply_modal_card"))
         .order(Order::Foreground)
@@ -45,11 +57,11 @@ pub fn show(ctx: &Context, state: &AppState) -> Vec<UiAction> {
                 .fill(theme::BG_PANEL)
                 .stroke(Stroke::new(1.5_f32, theme::BORDER_STRONG))
                 .corner_radius(CornerRadius::same(12))
-                .inner_margin(Margin::same(18))
+                .inner_margin(Margin::same(16))
                 .show(ui, |ui| {
                     ui.set_width(card_width);
                     show_header(ui, state);
-                    ui.add_space(10.0);
+                    ui.add_space(8.0);
 
                     ScrollArea::vertical()
                         .id_salt("apply_modal_table_diffs")
@@ -60,13 +72,13 @@ pub fn show(ctx: &Context, state: &AppState) -> Vec<UiAction> {
                         });
 
                     if let Some(progress) = &state.busy {
-                        ui.add_space(10.0);
+                        ui.add_space(8.0);
                         show_busy_progress(ui, progress);
                     }
 
-                    ui.add_space(12.0);
-                    ui.separator();
                     ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(6.0);
                     show_footer(ui, state, &mut actions);
                 });
         });
@@ -77,20 +89,39 @@ pub fn show(ctx: &Context, state: &AppState) -> Vec<UiAction> {
 fn show_header(ui: &mut egui::Ui, state: &AppState) {
     let changed_tables = state.cached_diff.changed_count();
     let changed_bytes = state.cached_diff.total_changed_bytes();
+    let is_demo = state.connection == ConnectionMode::Demo;
 
     ui.horizontal(|ui| {
-        theme::inline_icon(ui, IconKind::Flash, 20.0, theme::ACCENT_MAGENTA);
+        let icon_color = if is_demo {
+            theme::ACCENT_CYAN
+        } else {
+            theme::ACCENT_MAGENTA
+        };
+        theme::inline_icon(ui, IconKind::Flash, 20.0, icon_color);
+        let heading = if is_demo {
+            "Review & Simulate Changes"
+        } else {
+            "Review & Apply Changes"
+        };
         ui.label(
-            RichText::new("Review & Apply Changes")
+            RichText::new(heading)
                 .font(theme::font_semibold(17.0))
                 .color(theme::TEXT_PRIMARY),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if changed_tables > 0 {
+                let bytes_word = if changed_bytes == 1 { "byte" } else { "bytes" };
+                let (verb, tone) = if is_demo {
+                    ("Will simulate", BadgeTone::Cyan)
+                } else {
+                    ("Will flash", BadgeTone::Magenta)
+                };
                 status_badge(
                     ui,
-                    &format!("Will flash {changed_tables} of 5 tables ({changed_bytes} B)"),
-                    BadgeTone::Magenta,
+                    &format!(
+                        "{verb} {changed_tables} of 5 tables ({changed_bytes} {bytes_word} changed)"
+                    ),
+                    tone,
                     false,
                 );
             } else {
@@ -99,18 +130,43 @@ fn show_header(ui: &mut egui::Ui, state: &AppState) {
         });
     });
 
-    ui.add_space(4.0);
-    ui.label(
-        RichText::new(
-            "Only modified tables are written to onboard SPI flash. Unchanged tables are skipped automatically.",
-        )
-        .font(theme::font_regular(12.0))
-        .color(theme::TEXT_SECONDARY),
-    );
+    if is_demo {
+        ui.add_space(6.0);
+        Frame::NONE
+            .fill(theme::with_alpha(theme::ACCENT_CYAN, 22))
+            .stroke(Stroke::new(
+                1.0_f32,
+                theme::with_alpha(theme::ACCENT_CYAN, 140),
+            ))
+            .corner_radius(CornerRadius::same(7))
+            .inner_margin(Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(
+                    RichText::new("Demo Mode — simulated only, nothing is written to hardware")
+                        .font(theme::font_semibold(12.0))
+                        .color(theme::ACCENT_CYAN),
+                );
+            });
+    } else {
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(
+                "Only modified tables are written to onboard SPI flash. Unchanged tables are skipped automatically.",
+            )
+            .font(theme::font_regular(12.0))
+            .color(theme::TEXT_SECONDARY),
+        );
+    }
 }
 
 fn show_table_diff_list(ui: &mut egui::Ui, state: &AppState) {
-    for id in TableId::ALL {
+    // Sort changed tables above unchanged tables so every pending flash is visible immediately.
+    let mut ordered: Vec<TableId> = TableId::ALL.into_iter().collect();
+    ordered.sort_by_key(|&id| !state.cached_diff.table(id).is_some_and(|d| d.changed));
+
+    let row_w = (ui.available_width() - 8.0).max(200.0);
+    for id in ordered {
         let td = state.cached_diff.table(id);
         let changed = td.is_some_and(|d| d.changed);
         let changed_bytes = td.map_or(0, |d| d.changed_bytes);
@@ -126,14 +182,19 @@ fn show_table_diff_list(ui: &mut egui::Ui, state: &AppState) {
         } else {
             theme::BG_ELEVATED
         };
+        let margin = if changed {
+            Margin::symmetric(10, 8)
+        } else {
+            Margin::symmetric(10, 5)
+        };
 
         Frame::NONE
             .fill(fill)
             .stroke(Stroke::new(1.0_f32, border))
             .corner_radius(CornerRadius::same(8))
-            .inner_margin(Margin::same(10))
+            .inner_margin(margin)
             .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
+                ui.set_width((row_w - 22.0).max(160.0));
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(table_display_title(id))
@@ -158,9 +219,9 @@ fn show_table_diff_list(ui: &mut egui::Ui, state: &AppState) {
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if changed {
-                            status_badge(ui, "[FLASH]", BadgeTone::Magenta, false);
+                            status_badge(ui, "Will flash", BadgeTone::Magenta, false);
                         } else {
-                            status_badge(ui, "[SKIP]", BadgeTone::Neutral, false);
+                            status_badge(ui, "Unchanged", BadgeTone::Neutral, false);
                         }
                     });
                 });
@@ -169,7 +230,7 @@ fn show_table_diff_list(ui: &mut egui::Ui, state: &AppState) {
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new(format!(
-                            "{changed_bytes} byte(s) differ from device snapshot"
+                            "{changed_bytes} bytes changed from device snapshot"
                         ))
                         .font(theme::font_regular(11.5))
                         .color(theme::TEXT_SECONDARY),
@@ -185,7 +246,7 @@ fn show_table_diff_list(ui: &mut egui::Ui, state: &AppState) {
                     }
                 }
             });
-        ui.add_space(6.0);
+        ui.add_space(4.0);
     }
 }
 
@@ -237,7 +298,7 @@ fn show_busy_progress(ui: &mut egui::Ui, progress: &BusyProgress) {
 
 fn show_footer(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<UiAction>) {
     let not_busy = !state.is_busy();
-    let can_flash = not_busy && state.cached_diff.has_changes();
+    let can_flash = not_busy && state.is_connected() && state.cached_diff.has_changes();
 
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
@@ -271,16 +332,15 @@ fn show_footer(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<UiAction>)
             }
         });
 
+        let is_demo = state.connection == ConnectionMode::Demo;
+        let (cta_label, cta_style) = if is_demo {
+            ("Simulate Apply (Demo)", PillStyle::PrimaryCyan)
+        } else {
+            ("Flash Changed Tables", PillStyle::PrimaryMagenta)
+        };
+
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if pill_icon_button(
-                ui,
-                IconKind::Flash,
-                "Flash Changed Tables",
-                PillStyle::PrimaryMagenta,
-                can_flash,
-            )
-            .clicked()
-            {
+            if pill_icon_button(ui, IconKind::Flash, cta_label, cta_style, can_flash).clicked() {
                 actions.push(UiAction::ApplyStagedChanges {
                     verify_readback: state.verify_readback,
                 });

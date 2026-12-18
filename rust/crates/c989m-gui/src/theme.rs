@@ -177,31 +177,31 @@ pub fn apply_theme(ctx: &Context) {
     visuals.widgets.noninteractive.weak_bg_fill = BG_PANEL;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
-    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(6);
+    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(3);
 
     visuals.widgets.inactive.bg_fill = BG_ELEVATED;
     visuals.widgets.inactive.weak_bg_fill = BG_ELEVATED;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_STRONG);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(6);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(3);
 
     visuals.widgets.hovered.bg_fill = BG_ELEVATED_HOVER;
     visuals.widgets.hovered.weak_bg_fill = BG_ELEVATED_HOVER;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, BORDER_STRONG);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.2_f32, ACCENT_CYAN);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.2_f32, TEXT_PRIMARY);
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(6);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(3);
 
     visuals.widgets.active.bg_fill = with_alpha(ACCENT_CYAN, 36);
     visuals.widgets.active.weak_bg_fill = with_alpha(ACCENT_CYAN, 36);
     visuals.widgets.active.bg_stroke = Stroke::new(1.2_f32, ACCENT_CYAN);
     visuals.widgets.active.fg_stroke = Stroke::new(1.5_f32, TEXT_PRIMARY);
-    visuals.widgets.active.corner_radius = CornerRadius::same(6);
+    visuals.widgets.active.corner_radius = CornerRadius::same(3);
 
     visuals.widgets.open.bg_fill = BG_ELEVATED_HOVER;
     visuals.widgets.open.weak_bg_fill = BG_ELEVATED_HOVER;
     visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, ACCENT_CYAN);
     visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
-    visuals.widgets.open.corner_radius = CornerRadius::same(6);
+    visuals.widgets.open.corner_radius = CornerRadius::same(3);
 
     let mut style = Style {
         visuals,

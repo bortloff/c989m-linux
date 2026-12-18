@@ -1,12 +1,14 @@
 //! LED Tester view: 6-color per-key RGB hardware tester with automatic recovery backup.
 
+use std::path::Path;
+
 use c989m_core::{Brightness, ProbeBatch, ProbeGroup, probe};
 use egui::{
     Align, Align2, CornerRadius, Grid, Layout, RichText, ScrollArea, Sense, Stroke, StrokeKind,
     pos2, vec2,
 };
 
-use crate::state::{AppState, UiAction};
+use crate::state::{AppState, ConnectionMode, UiAction};
 use crate::theme::{self, IconKind};
 use crate::widgets::chrome::{
     BadgeTone, PillStyle, pill_button, pill_icon_button, section_card, status_badge, step_bar,
@@ -49,7 +51,7 @@ pub fn show(ui: &mut egui::Ui, state: &AppState) -> Vec<UiAction> {
         .id_salt("probe_control_deck_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            let avail = ui.available_width();
+            let avail = (ui.available_width() - 8.0).max(320.0);
             if avail >= 760.0 {
                 let gap = 10.0;
                 let left_w = ((avail - gap) * 0.48).floor();
@@ -111,7 +113,7 @@ fn show_tester_controls_card(
         Some("6-color per-key RGB test"),
         |ui| {
             show_group_and_pager_controls(ui, state, batch_idx, total_batches, actions);
-            ui.add_space(6.0);
+            ui.add_space(4.0);
             if let Some(bri) = step_bar(
                 ui,
                 "Probe Brightness",
@@ -124,9 +126,19 @@ fn show_tester_controls_card(
                     bri.max(1),
                 )));
             }
-            ui.add_space(6.0);
+            ui.add_space(4.0);
             show_probe_action_buttons(ui, state, has_batch, actions);
-            ui.add_space(6.0);
+            if state.connection == ConnectionMode::Demo {
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(
+                        "Demo simulation only — connect Live Hardware to light physical LEDs",
+                    )
+                    .font(theme::font_regular(11.0))
+                    .color(theme::ACCENT_CYAN),
+                );
+            }
+            ui.add_space(4.0);
             show_recovery_backup_status(ui, state);
         },
     );
@@ -168,7 +180,7 @@ fn show_group_and_pager_controls(
             .font(theme::font_regular(11.5))
             .color(theme::TEXT_MUTED),
     );
-    ui.add_space(8.0);
+    ui.add_space(4.0);
 
     ui.horizontal(|ui| {
         let can_prev = total_batches > 1 && batch_idx > 0;
@@ -200,14 +212,16 @@ fn show_probe_action_buttons(
     has_batch: bool,
     actions: &mut Vec<UiAction>,
 ) {
-    let not_busy = !state.is_busy();
+    let can_operate = !state.is_busy() && state.is_connected();
+    let has_matching_backup =
+        state.probe_active_backup.is_some() && state.probe_backup_mode == Some(state.connection);
     ui.horizontal_wrapped(|ui| {
         if pill_icon_button(
             ui,
             IconKind::Flash,
             "Light Batch",
             PillStyle::PrimaryMagenta,
-            not_busy && has_batch,
+            can_operate && has_batch,
         )
         .on_hover_text(
             "Backs up current 0x12 lighting first, then lights these LEDs in User Define mode",
@@ -217,14 +231,20 @@ fn show_probe_action_buttons(
             actions.push(UiAction::LightProbeBatch);
         }
 
+        let restore_tooltip = if has_matching_backup {
+            "Restore original 0x12 lighting from the saved recovery backup"
+        } else {
+            "No active recovery backup yet — click Light Batch first"
+        };
         if pill_icon_button(
             ui,
             IconKind::Undo,
             "Restore Original Lighting",
             PillStyle::PrimaryCyan,
-            not_busy,
+            can_operate && has_matching_backup,
         )
-        .on_hover_text("Restore original 0x12 lighting from the saved recovery backup")
+        .on_hover_text(restore_tooltip)
+        .on_disabled_hover_text(restore_tooltip)
         .clicked()
         {
             actions.push(UiAction::RestoreProbeLighting);
@@ -235,18 +255,21 @@ fn show_probe_action_buttons(
 fn show_recovery_backup_status(ui: &mut egui::Ui, state: &AppState) {
     surface_card(ui, |ui| {
         ui.set_min_width(ui.available_width());
-        if let Some(backup) = &state.probe_active_backup {
+        if let Some(backup) = &state.probe_active_backup
+            && state.probe_backup_mode == Some(state.connection)
+        {
             ui.horizontal(|ui| {
                 status_badge(ui, "Recovery Backup Active", BadgeTone::Ok, false);
             });
             ui.add_space(4.0);
             ui.label(
-                RichText::new(backup.display().to_string())
+                RichText::new(shorten_home_path(backup))
                     .font(theme::font_mono(11.0))
                     .color(theme::TEXT_SECONDARY),
             );
         } else {
-            let default_path = probe::default_backup_path();
+            let default_path = AppState::probe_backup_path_for(state.connection)
+                .unwrap_or_else(probe::default_backup_path);
             ui.horizontal(|ui| {
                 status_badge(ui, "Auto-Backup Armed", BadgeTone::Cyan, false);
             });
@@ -254,13 +277,23 @@ fn show_recovery_backup_status(ui: &mut egui::Ui, state: &AppState) {
             ui.label(
                 RichText::new(format!(
                     "Original 0x12 lighting is preserved at {} before any test flash.",
-                    default_path.display()
+                    shorten_home_path(&default_path)
                 ))
                 .font(theme::font_mono(10.5))
                 .color(theme::TEXT_MUTED),
             );
         }
     });
+}
+
+fn shorten_home_path(path: &Path) -> String {
+    if let Some(home) = std::env::var_os("HOME")
+        && !home.is_empty()
+        && let Ok(rel) = path.strip_prefix(Path::new(&home))
+    {
+        return format!("~/{}", rel.display());
+    }
+    path.display().to_string()
 }
 
 fn show_batch_legend_card(ui: &mut egui::Ui, batch: Option<&ProbeBatch>) {
@@ -305,7 +338,7 @@ fn show_batch_legend_card(ui: &mut egui::Ui, batch: Option<&ProbeBatch>) {
                     ui.label(
                         RichText::new(heading)
                             .font(theme::font_semibold(11.0))
-                            .color(theme::TEXT_MUTED),
+                            .color(theme::TEXT_SECONDARY),
                     );
                 }
                 ui.end_row();
@@ -387,5 +420,20 @@ mod tests {
                 "LED tester group {group:?} must have at least 1 batch"
             );
         }
+    }
+
+    #[test]
+    fn shorten_home_path_replaces_home_prefix() {
+        if let Some(home) = std::env::var_os("HOME") {
+            let p = Path::new(&home).join(".cache/c989m/probe-restore-0x12.bin");
+            assert_eq!(
+                shorten_home_path(&p),
+                "~/.cache/c989m/probe-restore-0x12.bin"
+            );
+        }
+        assert_eq!(
+            shorten_home_path(Path::new("/tmp/probe-restore.bin")),
+            "/tmp/probe-restore.bin"
+        );
     }
 }

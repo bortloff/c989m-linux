@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import re
+
+_RGB_HEX_RE = re.compile(r"[0-9a-fA-F]{6}")
+_HEX_USAGE_RE = re.compile(r"0[xX][0-9a-fA-F]+")
+
 LIGHT_MODES: dict[str, int] = {
     "static": 0x01,
     "colorful": 0x02,
@@ -158,13 +163,11 @@ for _name, _usage in HID_KEYS.items():
 
 
 def parse_rgb(s: str) -> tuple[int, int, int]:
-    h = s.strip().lstrip("#")
-    if len(h) != 6:
+    raw = s.strip()
+    h = raw[1:] if raw.startswith("#") else raw
+    if not _RGB_HEX_RE.fullmatch(h):
         raise ValueError(f"Invalid RGB hex '{s}' (expected RRGGBB or #RRGGBB)")
-    try:
-        return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
-    except ValueError as exc:
-        raise ValueError(f"Invalid RGB hex '{s}' (expected RRGGBB or #RRGGBB)") from exc
+    return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
 
 
 def format_rgb(r: int, g: int, b: int) -> str:
@@ -172,6 +175,8 @@ def format_rgb(r: int, g: int, b: int) -> str:
 
 
 def parse_mode(s: str | int) -> int:
+    if isinstance(s, bool):
+        raise ValueError(f"Unknown lighting mode '{s}'")
     if isinstance(s, int):
         val = s
         if val == 20:
@@ -220,14 +225,18 @@ def parse_key_spec(spec: str) -> bytes:
             raise ValueError(f"Consumer code out of range: {code}")
         return bytes([0x03, code & 0xFF, (code >> 8) & 0xFF, 0x00])
     if s.startswith("mouse:"):
-        btn = s[6:]
+        btn = s[6:].strip()
+        if not btn:
+            raise ValueError("Empty mouse button specification")
         mask = MOUSE_BUTTONS[btn] if btn in MOUSE_BUTTONS else int(btn, 0)
         if not (0 <= mask <= 0xFF):
             raise ValueError(f"Mouse mask out of range: {mask}")
         return bytes([0x01, 0x01, mask & 0xFF, 0x00])
-    parts = [p.strip() for p in s.split("+") if p.strip()]
-    if not parts:
+    if not s:
         raise ValueError("Empty key specification")
+    parts = [p.strip() for p in s.split("+")]
+    if any(not p for p in parts):
+        raise ValueError(f"Malformed key specification '{spec}'")
     mod = 0
     for p in parts[:-1]:
         if p not in MOD_BITS:
@@ -235,12 +244,16 @@ def parse_key_spec(spec: str) -> bytes:
         mod |= MOD_BITS[p]
     last = parts[-1]
     if last.startswith("0x"):
+        if not _HEX_USAGE_RE.fullmatch(last):
+            raise ValueError(f"Invalid hex HID usage '{last}'")
         usage = int(last, 16)
+        if not (0 <= usage <= 0xFF):
+            raise ValueError(f"HID usage out of range (0x00..0xff): '{last}'")
     elif last in HID_KEYS:
         usage = HID_KEYS[last]
     else:
         raise ValueError(f"Unknown key '{last}'")
-    return bytes([0x02, mod, usage & 0xFF, 0x00])
+    return bytes([0x02, mod, usage, 0x00])
 
 
 def format_key_spec(entry: bytes | bytearray) -> str:

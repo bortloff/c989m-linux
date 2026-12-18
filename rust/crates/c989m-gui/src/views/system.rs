@@ -21,7 +21,7 @@ pub fn show(ui: &mut egui::Ui, state: &AppState) -> Vec<UiAction> {
         .id_salt("system_view_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            let avail = ui.available_width();
+            let avail = (ui.available_width() - 8.0).max(320.0);
             if avail >= 760.0 {
                 let gap = 10.0;
                 let left_w = ((avail - gap) * 0.48).floor();
@@ -34,7 +34,7 @@ pub fn show(ui: &mut egui::Ui, state: &AppState) -> Vec<UiAction> {
                         |ui| {
                             ui.set_max_width(left_w);
                             show_device_card(ui, state, &mut actions);
-                            ui.add_space(10.0);
+                            ui.add_space(8.0);
                             show_backup_restore_card(ui, state, &mut actions);
                         },
                     );
@@ -44,22 +44,22 @@ pub fn show(ui: &mut egui::Ui, state: &AppState) -> Vec<UiAction> {
                         |ui| {
                             ui.set_max_width(right_w);
                             show_layer_maintenance_card(ui, state, &mut actions);
-                            ui.add_space(10.0);
+                            ui.add_space(8.0);
                             show_settings_hex_card(ui, state);
-                            ui.add_space(10.0);
+                            ui.add_space(8.0);
                             show_about_card(ui);
                         },
                     );
                 });
             } else {
                 show_device_card(ui, state, &mut actions);
-                ui.add_space(10.0);
+                ui.add_space(8.0);
                 show_backup_restore_card(ui, state, &mut actions);
-                ui.add_space(10.0);
+                ui.add_space(8.0);
                 show_layer_maintenance_card(ui, state, &mut actions);
-                ui.add_space(10.0);
+                ui.add_space(8.0);
                 show_settings_hex_card(ui, state);
-                ui.add_space(10.0);
+                ui.add_space(8.0);
                 show_about_card(ui);
             }
         });
@@ -95,7 +95,12 @@ fn show_device_card(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<UiAct
                 .as_ref()
                 .and_then(|d| d.hidraw_path.as_deref())
             {
-                key_value_row(ui, "HIDRAW Node", hidraw, true);
+                let node_text = if state.connection == ConnectionMode::Demo {
+                    format!("{hidraw} (detected — inactive in Demo)")
+                } else {
+                    hidraw.to_owned()
+                };
+                key_value_row(ui, "HIDRAW Node", &node_text, true);
             }
 
             ui.add_space(10.0);
@@ -183,14 +188,22 @@ fn show_backup_restore_card(ui: &mut egui::Ui, state: &AppState, actions: &mut V
             ui.add_space(8.0);
 
             let not_busy = !state.is_busy();
+            let is_live = state.connection == ConnectionMode::Live;
+            let backup_tooltip = if is_live {
+                "Save all 5 onboard flash tables from your keyboard as .bin files"
+            } else {
+                "Connect Live Hardware to back up your keyboard"
+            };
             ui.horizontal_wrapped(|ui| {
                 if pill_button(
                     ui,
-                    "Backup All 5 Tables...",
-                    PillStyle::PrimaryCyan,
+                    "Backup All 5 Tables…",
+                    PillStyle::Secondary,
                     false,
-                    not_busy,
+                    not_busy && is_live,
                 )
+                .on_hover_text(backup_tooltip)
+                .on_disabled_hover_text(backup_tooltip)
                 .clicked()
                 {
                     actions.push(UiAction::RequestBackupAll);
@@ -198,7 +211,7 @@ fn show_backup_restore_card(ui: &mut egui::Ui, state: &AppState, actions: &mut V
 
                 if pill_button(
                     ui,
-                    "Restore from Backup...",
+                    "Restore from Backup…",
                     PillStyle::Secondary,
                     false,
                     not_busy,
@@ -317,9 +330,9 @@ fn show_restore_outcomes(
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if will_flash {
-                    status_badge(ui, "[FLASH]", BadgeTone::Magenta, false);
+                    status_badge(ui, "Will flash", BadgeTone::Magenta, false);
                 } else {
-                    status_badge(ui, "[SKIP]", BadgeTone::Neutral, false);
+                    status_badge(ui, "Unchanged", BadgeTone::Neutral, false);
                 }
             });
         });
@@ -355,12 +368,12 @@ fn show_layer_maintenance_card(ui: &mut egui::Ui, _state: &AppState, actions: &m
         |ui| {
             ui.label(
                 RichText::new(
-                    "Resetting a keymap layer writes firmware defaults (00000000) into your staged working buffer only. Use Review & Apply in the top bar to flash changes.",
+                    "Resets stage changes in memory only (Top resets to firmware defaults; Fn restores factory media & blank layout).",
                 )
                 .font(theme::font_regular(12.0))
                 .color(theme::TEXT_SECONDARY),
             );
-            ui.add_space(8.0);
+            ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
                 if pill_button(
@@ -400,6 +413,7 @@ fn show_settings_hex_card(ui: &mut egui::Ui, state: &AppState) {
         "Settings Table (settings_0x16.bin)",
         Some("Read-Only in v1"),
         |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
             ui.horizontal(|ui| {
                 status_badge(ui, "Read-Only in v1", BadgeTone::Neutral, false);
                 if tail_ok {
@@ -408,17 +422,19 @@ fn show_settings_hex_card(ui: &mut egui::Ui, state: &AppState) {
                     status_badge(ui, "Tail Invalid", BadgeTone::Error, false);
                 }
             });
-            ui.add_space(6.0);
-            key_value_row(ui, "Size / Chunks", "64 bytes · 1 chunk (0x16)", true);
-            key_value_row(ui, "Checksum16", &format!("0x{csum:04X}"), true);
-            ui.add_space(6.0);
+            key_value_row(
+                ui,
+                "Size / Checksum16",
+                &format!("64 B · 1 chunk (0x16) · 0x{csum:04X}"),
+                true,
+            );
 
             let dump = format_settings_hex(settings);
             Frame::NONE
                 .fill(theme::BG_CANVAS)
                 .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
                 .corner_radius(CornerRadius::same(6))
-                .inner_margin(Margin::same(10))
+                .inner_margin(Margin::symmetric(10, 7))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ScrollArea::horizontal()
@@ -436,12 +452,11 @@ fn show_settings_hex_card(ui: &mut egui::Ui, state: &AppState) {
                         });
                 });
 
-            ui.add_space(6.0);
             ui.label(
                 RichText::new(
-                    "Note: Writing unverified firmware bytes (such as Fn Momentary/Toggle) is disabled in v1 to protect hardware.",
+                    "Writing unverified firmware bytes (such as Fn Momentary/Toggle) is disabled in v1 to protect hardware.",
                 )
-                .font(theme::font_regular(11.5))
+                .font(theme::font_regular(11.0))
                 .color(theme::TEXT_MUTED),
             );
         },
@@ -454,18 +469,27 @@ fn show_about_card(ui: &mut egui::Ui) {
         "About",
         Some("Cloud Nine C989M Linux Configurator"),
         |ui| {
-            key_value_row(ui, "Application", "Cloud Nine C989M (ErgoFS)", false);
-            key_value_row(ui, "Version", env!("CARGO_PKG_VERSION"), true);
-            key_value_row(ui, "License", "MIT License", false);
-            key_value_row(ui, "Architecture", "Pure Rust + egui (Zero Daemon)", false);
-            ui.add_space(6.0);
+            ui.spacing_mut().item_spacing.y = 4.0;
+            key_value_row(
+                ui,
+                "Version & License",
+                &format!("v{} · MIT License", env!("CARGO_PKG_VERSION")),
+                true,
+            );
+            key_value_row(
+                ui,
+                "Bundled Fonts",
+                "Fira Sans (OFL-1.1), DejaVu Sans Mono",
+                false,
+            );
+            ui.add_space(2.0);
             ui.label(
-            RichText::new(
-                "100% file-compatible with c989mctl TOML/JSON profiles and 5-table binary flash backups. See PROTOCOL.md for wire documentation.",
-            )
-            .font(theme::font_regular(11.5))
-            .color(theme::TEXT_MUTED),
-        );
+                RichText::new(
+                    "Native Linux configurator (zero background daemon) — 100% file-compatible with c989mctl TOML/JSON profiles and 5-table flash backups.",
+                )
+                .font(theme::font_regular(11.5))
+                .color(theme::TEXT_MUTED),
+            );
         },
     );
 }

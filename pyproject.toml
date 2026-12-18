@@ -6,7 +6,8 @@ build-backend = "setuptools.build_meta"
 name = "c989m-linux"
 version = "0.2.0"
 description = "Linux control CLI, protocol library, and declarative profile manager for the Cloud Nine C989M (ErgoFS) keyboard"
-readme = "PROTOCOL.md"
+readme = "README.md"
+license = "MIT"
 requires-python = ">=3.11"
 dependencies = []
 keywords = ["cloud-nine", "c989m", "ergofs", "keyboard", "hidraw", "linux"]
@@ -22,6 +23,11 @@ classifiers = [
     "Topic :: System :: Hardware",
     "Topic :: Utilities",
 ]
+
+[project.urls]
+Homepage = "https://github.com/sharivegas/c989m-linux"
+Repository = "https://github.com/sharivegas/c989m-linux"
+Issues = "https://github.com/sharivegas/c989m-linux/issues"
 
 [project.scripts]
 c989mctl = "c989m.cli:main"

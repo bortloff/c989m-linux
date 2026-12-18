@@ -495,6 +495,304 @@ class TestHyprlandHookScript(unittest.TestCase):
             )
             self.assertEqual(res_u_strict.returncode, 1)
 
+    def test_hook_per_uid_tmp_lock_no_trunc_mode_and_lock_held_env(self) -> None:
+        if not shutil.which("flock"):
+            self.skipTest("flock not installed")
+
+        uid = os.geteuid()
+        expected_tmp_lock = pathlib.Path(f"/tmp/c989mctl-{uid}.lock")
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = pathlib.Path(td)
+            env_log = td_path / "env.log"
+            mock_bin = td_path / "mock_c989mctl"
+            mock_bin.write_text(
+                "#!/usr/bin/env bash\n"
+                f"printf 'LOCK_HELD=%s\\n' \"${{C989M_LOCK_HELD:-unset}}\" > {str(env_log)!r}\n",
+                encoding="utf-8",
+            )
+            mock_bin.chmod(0o755)
+
+            # 1) Custom lock file with pre-existing content must NOT be truncated (no O_TRUNC),
+            #    and child receives C989M_LOCK_HELD=1
+            existing_lock = td_path / "existing.lock"
+            existing_lock.write_text("KEEP-ME\n", encoding="utf-8")
+            env1 = os.environ.copy()
+            env1["C989MCTL"] = str(mock_bin)
+            env1["C989M_LOCK_FILE"] = str(existing_lock)
+            env1.pop("C989M_LOCK_HELD", None)
+
+            res1 = subprocess.run([str(HOOK_FILE), "status"], env=env1, capture_output=True, text=True)
+            self.assertEqual(res1.returncode, 0, res1.stderr)
+            self.assertEqual(existing_lock.read_text(encoding="utf-8"), "KEEP-ME\n")
+            self.assertEqual(env_log.read_text(encoding="utf-8").strip(), "LOCK_HELD=1")
+
+            # 2) Newly created lock file gets 0600 permissions
+            fresh_lock = td_path / "fresh.lock"
+            env1["C989M_LOCK_FILE"] = str(fresh_lock)
+            res_fresh = subprocess.run([str(HOOK_FILE), "status"], env=env1, capture_output=True, text=True)
+            self.assertEqual(res_fresh.returncode, 0, res_fresh.stderr)
+            self.assertEqual(stat.S_IMODE(fresh_lock.stat().st_mode), 0o600)
+
+            # 3) Unset C989M_LOCK_FILE and XDG_RUNTIME_DIR uses /tmp/c989mctl-<uid>.lock
+            env_tmp = os.environ.copy()
+            env_tmp["C989MCTL"] = str(mock_bin)
+            env_tmp.pop("C989M_LOCK_FILE", None)
+            env_tmp.pop("XDG_RUNTIME_DIR", None)
+            env_tmp.pop("C989M_LOCK_HELD", None)
+            existed_before = expected_tmp_lock.exists()
+            try:
+                res_tmp = subprocess.run([str(HOOK_FILE), "status"], env=env_tmp, capture_output=True, text=True)
+                self.assertEqual(res_tmp.returncode, 0, res_tmp.stderr)
+                self.assertTrue(expected_tmp_lock.is_file())
+            finally:
+                if not existed_before:
+                    expected_tmp_lock.unlink(missing_ok=True)
+
+            # 4) When flock is NOT in PATH, hook runs without exporting C989M_LOCK_HELD=1
+            no_flock_bin = td_path / "no_flock_path"
+            no_flock_bin.mkdir()
+            for tool in ("bash", "dirname", "readlink", "mkdir", "id", "date", "printf"):
+                tool_path = shutil.which(tool)
+                if tool_path:
+                    os.symlink(tool_path, no_flock_bin / tool)
+            env_no_flock = {
+                "PATH": str(no_flock_bin),
+                "HOME": str(td_path),
+                "C989MCTL": str(mock_bin),
+                "C989M_LOCK_FILE": str(td_path / "unused.lock"),
+            }
+            res_nf = subprocess.run(["/usr/bin/env", "bash", str(HOOK_FILE), "status"], env=env_no_flock, capture_output=True, text=True)
+            self.assertEqual(res_nf.returncode, 0, res_nf.stderr)
+            self.assertEqual(env_log.read_text(encoding="utf-8").strip(), "LOCK_HELD=unset")
+
+
+class TestHyprlandLuaHardening(unittest.TestCase):
+    def test_no_personal_paths_in_hypr_files(self) -> None:
+        for path in (LUA_FILE, HYPR_DIR / "README.md", HOOK_FILE):
+            text = path.read_text(encoding="utf-8")
+            self.assertNotIn("/home/sharivegas", text, f"Personal path found in {path}")
+            self.assertNotIn("/dev/c989m-linux", text, f"Personal dev path found in {path}")
+
+    def test_symlink_script_dir_file_exists_missing_profile_and_fallback_cmd(self) -> None:
+        lua = shutil.which("lua")
+        if not lua:
+            self.skipTest("lua interpreter not installed")
+
+        harness = r"""
+local symlink_lua_path = arg[1]
+local real_hypr_dir = arg[2]
+local standalone_lua_path = arg[3]
+local temp_dir = arg[4]
+local empty_file = arg[5]
+local fake_bin = arg[6]
+
+local function make_mock_hl()
+    local submap_binds = {}
+    local active_submap_def = nil
+    local events = {}
+    local exec_cmds = {}
+    local dispatches = {}
+    local notifications = {}
+    local function make_dsp(tag)
+        return function(...) return { tag = tag, args = { ... } } end
+    end
+    _G.HLDE = nil
+    _G.hl = {
+        bind = function(keys, action, bind_opts)
+            if active_submap_def then
+                submap_binds[active_submap_def][keys] = { action = action, opts = bind_opts or {} }
+            end
+            return {}
+        end,
+        unbind = function() end,
+        get_current_submap = function() return "" end,
+        define_submap = function(name, fn)
+            submap_binds[name] = {}
+            active_submap_def = name
+            fn()
+            active_submap_def = nil
+        end,
+        dispatch = function(d) table.insert(dispatches, d) end,
+        exec_cmd = function(cmd) table.insert(exec_cmds, cmd) end,
+        on = function(ev, cb)
+            events[ev] = events[ev] or {}
+            table.insert(events[ev], cb)
+            return {}
+        end,
+        dsp = {
+            exec_cmd = make_dsp("exec_cmd"),
+            submap = make_dsp("submap"),
+            window = {
+                center = make_dsp("window.center"),
+                close = make_dsp("window.close"),
+                float = make_dsp("window.float"),
+                fullscreen = make_dsp("window.fullscreen"),
+                move = make_dsp("window.move"),
+                pin = make_dsp("window.pin"),
+                resize = make_dsp("window.resize"),
+            },
+            workspace = { toggle_special = make_dsp("workspace.toggle_special") },
+        },
+        notification = {
+            create = function(nopts) table.insert(notifications, nopts); return {} end,
+        },
+    }
+    return submap_binds, events, exec_cmds, dispatches, notifications
+end
+
+-- 1) Loading via symlink resolves script_dir to real repo/hypr and finds c989m-hook.sh
+make_mock_hl()
+local mod_sym = assert(dofile(symlink_lua_path))
+assert(mod_sym.script_dir == real_hypr_dir,
+    "Expected symlink script_dir=" .. real_hypr_dir .. ", got " .. tostring(mod_sym.script_dir))
+assert(mod_sym.hook_script == real_hypr_dir .. "/c989m-hook.sh",
+    "Expected hook_script via symlink, got " .. tostring(mod_sym.hook_script))
+
+-- 2) file_exists rejects directories, accepts regular files (non-empty and empty)
+assert(mod_sym.file_exists(temp_dir) == false, "file_exists must reject directories")
+assert(mod_sym.file_exists(symlink_lua_path) == true, "file_exists must accept regular files")
+assert(mod_sym.file_exists(empty_file) == true, "file_exists must accept empty regular files")
+assert(mod_sym.file_exists(temp_dir .. "/does-not-exist.toml") == false, "file_exists must reject missing files")
+
+-- 3) Standalone copy (no hook_script nearby, no profile nearby):
+--    - missing profile `p` bind warns without invoking run_c989m or blocking normal RGB restore on exit
+--    - build_c989m_cmd fallback guards flock, respects C989M_LOCK_FILE / XDG / per-UID tmp, sets C989M_LOCK_HELD=1
+local submap_binds, events, exec_cmds, dispatches, notifications = make_mock_hl()
+local mod_sa = assert(dofile(standalone_lua_path))
+local fallback_cmd = nil
+if mod_sa.hook_script == nil then
+    fallback_cmd = mod_sa.build_c989m_cmd({ "rgb", "-b", "3" })
+else
+    -- Even if /usr/share/c989m-linux/hypr/c989m-hook.sh exists on this host,
+    -- force hook_script=nil to verify the standalone fallback command builder.
+    local f = assert(io.open(standalone_lua_path, "r"))
+    local src = f:read("*a")
+    f:close()
+    local patched, count = src:gsub("local hook_script = resolve_hook_script%(%)", "local hook_script = nil", 1)
+    assert(count == 1)
+    local mod_fb = assert(load(patched, "@" .. standalone_lua_path))()
+    fallback_cmd = mod_fb.build_c989m_cmd({ "rgb", "-b", "3" })
+end
+assert(fallback_cmd:find("command -v flock", 1, true), "Fallback cmd must guard flock: " .. fallback_cmd)
+assert(fallback_cmd:find("C989M_LOCK_FILE", 1, true), "Fallback cmd must respect C989M_LOCK_FILE: " .. fallback_cmd)
+assert(fallback_cmd:find("c989mctl-$(id -u).lock", 1, true), "Fallback cmd must use per-UID /tmp fallback: " .. fallback_cmd)
+assert(fallback_cmd:find("C989M_LOCK_HELD=1", 1, true), "Fallback cmd must set C989M_LOCK_HELD=1 under flock: " .. fallback_cmd)
+local f_cmd = assert(io.open(temp_dir .. "/fallback_cmd.sh", "w"))
+f_cmd:write(fallback_cmd .. "\n")
+f_cmd:close()
+
+local sm = assert(submap_binds["c989m"])
+local submap_cb = assert(events["keybinds.submap"][1])
+submap_cb("c989m")
+assert(#exec_cmds == 1, "Entering submap should set submap color")
+
+sm["p"].action()
+assert(#exec_cmds == 1, "Missing profile must NOT invoke run_c989m")
+local last_notif = notifications[#notifications]
+assert(last_notif and last_notif.icon == "warn" and last_notif.text:find("C989M: profile not found:", 1, true),
+    "Expected warn notification for missing profile")
+
+submap_cb("")
+assert(#exec_cmds == 2, "Exiting submap after missing profile must still restore normal RGB")
+assert(exec_cmds[2]:find("93cdf6", 1, true), "Expected normal RGB restore after missing profile")
+
+print("LUA_HARDENING_OK")
+"""
+        with tempfile.TemporaryDirectory() as td:
+            td_path = pathlib.Path(td)
+            link_dir = td_path / "custom.d" / "regular"
+            link_dir.mkdir(parents=True)
+            symlink_lua = link_dir / "c989m.lua"
+            os.symlink(LUA_FILE, symlink_lua)
+
+            standalone_dir = td_path / "standalone"
+            standalone_dir.mkdir()
+            standalone_lua = standalone_dir / "c989m.lua"
+            shutil.copy2(LUA_FILE, standalone_lua)
+
+            empty_file = td_path / "empty.toml"
+            empty_file.write_bytes(b"")
+
+            fake_bin_dir = td_path / "fake_bin"
+            fake_bin_dir.mkdir()
+            fallback_log = td_path / "fallback.log"
+            fake_bin = fake_bin_dir / "c989mctl"
+            fake_bin.write_text(
+                "#!/usr/bin/env bash\n"
+                f"printf '%s|%s\\n' \"${{C989M_LOCK_HELD:-unset}}\" \"$*\" > {str(fallback_log)!r}\n",
+                encoding="utf-8",
+            )
+            fake_bin.chmod(0o755)
+
+            harness_file = td_path / "hardening.lua"
+            harness_file.write_text(harness, encoding="utf-8")
+
+            env = os.environ.copy()
+            env["HOME"] = str(td_path / "empty_home")
+            pathlib.Path(env["HOME"]).mkdir()
+
+            res = subprocess.run(
+                [
+                    lua,
+                    str(harness_file),
+                    str(symlink_lua),
+                    str(HYPR_DIR.resolve()),
+                    str(standalone_lua),
+                    str(td_path),
+                    str(empty_file),
+                    str(fake_bin),
+                ],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(
+                res.returncode,
+                0,
+                f"Lua hardening harness failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}",
+            )
+            self.assertIn("LUA_HARDENING_OK", res.stdout)
+
+            # Execute generated fallback command in /bin/sh with flock and without flock
+            fallback_sh = (td_path / "fallback_cmd.sh").read_text(encoding="utf-8").strip()
+            custom_lock = td_path / "lua_fallback.lock"
+            if shutil.which("flock"):
+                env_with_flock = os.environ.copy()
+                env_with_flock["PATH"] = f"{fake_bin_dir}:{os.environ.get('PATH', '')}"
+                env_with_flock["C989M_LOCK_FILE"] = str(custom_lock)
+                env_with_flock.pop("C989M_LOCK_HELD", None)
+                r_fl = subprocess.run(
+                    ["/bin/sh", "-c", fallback_sh],
+                    env=env_with_flock,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(r_fl.returncode, 0, r_fl.stderr)
+                self.assertTrue(custom_lock.is_file())
+                self.assertEqual(fallback_log.read_text(encoding="utf-8").strip(), "1|rgb -b 3")
+
+            no_flock_dir = td_path / "no_flock"
+            no_flock_dir.mkdir()
+            os.symlink(fake_bin, no_flock_dir / "c989mctl")
+            for tool in ("bash", "env", "id", "printf"):
+                tool_path = shutil.which(tool)
+                if tool_path:
+                    os.symlink(tool_path, no_flock_dir / tool)
+            env_no_flock = {"PATH": str(no_flock_dir), "HOME": str(td_path)}
+            r_nf = subprocess.run(
+                ["/bin/sh", "-c", fallback_sh],
+                env=env_no_flock,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(r_nf.returncode, 0, r_nf.stderr)
+            self.assertEqual(fallback_log.read_text(encoding="utf-8").strip(), "unset|rgb -b 3")
+
 
 if __name__ == "__main__":
     unittest.main()

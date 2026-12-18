@@ -20,7 +20,7 @@ Dropping `c989m.lua` into `~/.config/hypr/custom.d/regular/` lets it inherit `HL
 **Recommended (symlink — stays up to date with the repo and auto-locates `c989m-hook.sh` & `c989mctl`):**
 
 ```bash
-ln -s /home/sharivegas/dev/c989m-linux/hypr/c989m.lua \
+ln -s /path/to/c989m-linux/hypr/c989m.lua \
       ~/.config/hypr/custom.d/regular/c989m.lua
 ```
 
@@ -28,14 +28,14 @@ ln -s /home/sharivegas/dev/c989m-linux/hypr/c989m.lua \
 
 ```bash
 mkdir -p ~/.local/bin
-ln -s /home/sharivegas/dev/c989m-linux/c989mctl ~/.local/bin/c989mctl
-ln -s /home/sharivegas/dev/c989m-linux/hypr/c989m-hook.sh ~/.local/bin/c989m-hook.sh
+ln -s /path/to/c989m-linux/c989mctl ~/.local/bin/c989mctl
+ln -s /path/to/c989m-linux/hypr/c989m-hook.sh ~/.local/bin/c989m-hook.sh
 ```
 
 **Alternative (standalone copy to tweak locally):**
 
 ```bash
-cp /home/sharivegas/dev/c989m-linux/hypr/c989m.lua \
+cp /path/to/c989m-linux/hypr/c989m.lua \
    ~/.config/hypr/custom.d/regular/c989m.lua
 ```
 
@@ -63,7 +63,7 @@ All defaults and commented alternatives (e.g. terminal on `F13`, fullscreen on `
 
 ## `c989m` Submap Reference
 
-Press **`F16` (`M4`)** to enter the `c989m` submap. When `config.sync_submap_rgb = true` (default), entering the submap shifts the keyboard backlight to `config.colors.submap` (matugen `error` / `#ffb4ab` by default) via the `keybinds.submap` Lua event, and exiting restores `config.colors.normal` (matugen `primary` / `#93cdf6`).
+Press **`F16` (`M4`)** to enter the `c989m` submap. When `config.sync_submap_rgb = true` (default), entering the submap shifts the keyboard backlight to `config.colors.submap` (matugen `error` / `#ffb4ab` by default) via the `keybinds.submap` Lua event, and exiting restores `config.colors.normal` (matugen `primary` / `#93cdf6`). See [Important Configuration Knobs](#important-configuration-knobs) below if you use per-key or animated lighting and want to disable automatic submap RGB flashing.
 
 | Key(s) | Action |
 | :--- | :--- |
@@ -81,6 +81,20 @@ Press **`F16` (`M4`)** to enter the `c989m` submap. When `config.sync_submap_rgb
 
 If you explicitly trigger `s`, `u`, or `p` inside the submap, exiting the submap preserves your chosen mode instead of overwriting it with the normal static color.
 
+## Important Configuration Knobs
+
+Key defaults in the `local config = { ... }` table near the top of `hypr/c989m.lua` that you may want to review or override:
+
+- **`sync_submap_rgb` (default: `true`):** Entering the `c989m` submap (`M4` / `F16`) runs `c989mctl rgb -m static -c <submap>`, and exiting runs `c989mctl rgb -m static -c <normal>`. Because both transitions flash `static` mode via `04 f0`, **this overwrites any active per-key (`User Define`) or animated lighting effect** (e.g., `Spectrum`, `Breath`) and performs **2 SPI flash writes** per submap enter/exit. To keep your existing lighting untouched and avoid automatic flash writes, disable it in `c989m.lua`:
+  ```lua
+  sync_submap_rgb = false,
+  ```
+- **`unbind_f20_micmute` (default: `true`) & `F20` (`CUT`) lockscreen default:** Standard Linux XKB (`symbols/inet`) maps `F20` (`code:198`) to `XF86AudioMicMute`. With `unbind_f20_micmute = true`, `c989m.lua` calls `hl.unbind("XF86AudioMicMute")` so `CUT` (`F20`) does not also toggle mic mute under `hyprland-de`. **Laptop note:** if your laptop has a hardware Mic Mute key, unbinding `XF86AudioMicMute` disables that key too — set `unbind_f20_micmute = false` to preserve laptop Mic Mute behavior:
+  ```lua
+  unbind_f20_micmute = false,
+  ```
+  Additionally, `KEYS.F20` (`CUT`, right next to `PASTE`) triggers `config.apps.lockscreen` (`hyprlock`) on a single tap (`Shift + CUT` closes the active window). To prevent accidental screen locks, edit the `KEYS.F20` binding in `c989m.lua` (for example, bind `lockscreen` to `"SHIFT + " .. KEYS.F20` or swap the single-tap action to a non-disruptive command).
+
 ## Floating Window Rule for `c989m-gui`
 
 By default, `hypr/c989m.lua` registers a Hyprland 0.57.2+ `hl.window_rule` (`c989m-gui-float`) so the native configurator (`c989m-gui`) opens as a centered floating window at its natural `1280×800` layout size instead of getting squished by tiling layouts. It matches class `^(c989m-gui|Cloud Nine C989M)$` (covering both Wayland `app_id = "c989m-gui"` and earlier builds).
@@ -88,21 +102,36 @@ By default, `hypr/c989m.lua` registers a Hyprland 0.57.2+ `hl.window_rule` (`c98
 Configurable options in `hypr/c989m.lua`:
 
 - `config.float_gui` (default: `true`) — set to `false` if you prefer tiling `c989m-gui`.
-- `config.gui_size` (default: `{ 1280, 800 }`) — floating window width and height in pixels.
+- `config.gui_size` (default: `{ 1280, 800 }`) — floating window width and height in pixels (reduce if running on a 1280×720 or 1.5× fractional-scaled laptop display).
 
-**Standalone `hyprland.conf` equivalent (Hyprland 0.53+, non-Lua configs):**
+## Standalone `hyprland.conf` Snippet (Non-Lua Hyprland)
+
+If you use standard Hyprlang (`~/.config/hypr/hyprland.conf`) instead of Hyprland 0.57.2+ Lua, drop this snippet into your config (swap `wofi`/`grimblast`/`hyprlock` for your preferred tools; requires the HID-BPF fixup so `F13`–`F20` reach Hyprland):
 
 ```ini
+# Left-column macro/edit keys (F13–F20 via XKB keycodes; bypasses symbols/inet remapping)
+bind = , code:191, togglespecialworkspace, first                                  # M1 (F13)
+bind = , code:192, exec, cliphist list | wofi --dmenu | cliphist decode | wl-copy # M2 (F14)
+bind = , code:193, exec, grimblast copysave area                                  # M3 (F15)
+bind = , code:194, exec, c989m-gui                                                # M4 (F16)
+bind = , code:195, exec, wofi --show drun                                         # SELECT_ALL (F17)
+bind = , code:196, exec, hyprpicker -a                                            # COPY (F18)
+bind = , code:197, togglefloating,                                                # PASTE (F19)
+bind = SHIFT, code:198, exec, hyprlock                                            # Shift+CUT (F20)
+
+# Float c989m-gui at its natural layout size (Hyprland 0.53+)
 windowrule = match:class ^(c989m-gui|Cloud Nine C989M)$, float on
 windowrule = match:class ^(c989m-gui|Cloud Nine C989M)$, size 1280 800
 windowrule = match:class ^(c989m-gui|Cloud Nine C989M)$, center on
 ```
 
+> **Note:** On XKB `symbols/inet`, `code:198` (`F20`) also carries the `XF86AudioMicMute` keysym. If your config binds `XF86AudioMicMute` and you do not use a laptop Mic Mute key, add `unbind = , XF86AudioMicMute` above the `code:198` bind.
+
 ## HID Concurrency (`flock`) & Unplug Safety
 
 `hypr/c989m-hook.sh` wraps every `c989mctl` call launched by Hyprland:
 
-- **Serialized I/O:** Acquires `flock -w 5` on `${XDG_RUNTIME_DIR:-/tmp}/c989mctl.lock` before opening `/dev/hidraw*`. Rapidly toggling `F16` → `Escape` → `F16` queues cleanly rather than racing on the SONiX `04 18` HID session state machine.
+- **Serialized I/O:** Acquires `flock -w 5` on `${C989M_LOCK_FILE:-$XDG_RUNTIME_DIR/c989mctl.lock}` (falling back to `/tmp/c989mctl-<uid>.lock` when `XDG_RUNTIME_DIR` is unset) before opening `/dev/hidraw*`. Rapidly toggling `F16` → `Escape` → `F16` queues cleanly rather than racing on the SONiX `04 18` HID session state machine.
 - **Fault-tolerant no-op:** If the C989M is unplugged or `c989mctl` is unavailable, the hook exits `0` quietly so Hyprland never stalls or logs errors.
 - **Debugging:** Run with `C989M_HOOK_DEBUG=1 C989M_HOOK_STRICT=1 hypr/c989m-hook.sh status` (or set `C989M_HOOK_LOG=/tmp/c989m-hook.log`) to inspect errors.
 

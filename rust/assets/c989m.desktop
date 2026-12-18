@@ -6,6 +6,6 @@ Comment=Configure keymaps, per-key RGB lighting, Smart Wheel, and profiles for t
 Exec=c989m-gui
 Icon=input-keyboard
 Terminal=false
-Categories=Utility;HardwareSettings;Settings;
+Categories=Settings;HardwareSettings;
 Keywords=keyboard;rgb;keymap;ergofs;c989m;cloud-nine;sonix;
 StartupWMClass=c989m-gui

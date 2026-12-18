@@ -196,11 +196,11 @@ pub fn show_color_picker(
     let mut active_rgb = current;
 
     ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+        ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
 
         // Top row: HSV disc + vertical Value/Brightness bar.
         let avail_w = ui.available_width().max(180.0);
-        let wheel_size = (avail_w - 38.0).clamp(116.0, 156.0);
+        let wheel_size = (avail_w - 38.0).clamp(112.0, 142.0);
         let val_bar_w = 22.0;
 
         ui.horizontal(|ui| {
@@ -487,7 +487,7 @@ fn show_hex_row(ui: &mut Ui, state_id: Id, current: Rgb) -> Option<Rgb> {
             TextEdit::singleline(&mut edit.text)
                 .id(text_id)
                 .font(theme::font_mono(12.5))
-                .desired_width(88.0)
+                .desired_width(84.0)
                 .char_limit(7),
         );
 
@@ -499,6 +499,41 @@ fn show_hex_row(ui: &mut Ui, state_id: Id, current: Rgb) -> Option<Rgb> {
         }
         if resp.lost_focus() {
             edit.text = edit.last_rgb.to_hex().to_ascii_uppercase();
+        }
+
+        // Compact "Off" (#000000) button for turning LED / wheel ring off cleanly.
+        let is_off = current == Rgb::OFF;
+        let off_fill = if is_off {
+            theme::with_alpha(theme::ACCENT_CYAN, 38)
+        } else {
+            theme::BG_ELEVATED
+        };
+        let off_border = if is_off {
+            theme::ACCENT_CYAN
+        } else {
+            theme::BORDER_SUBTLE
+        };
+        if ui
+            .add(
+                egui::Button::new(RichText::new("Off").font(theme::font_semibold(11.5)).color(
+                    if is_off {
+                        theme::TEXT_PRIMARY
+                    } else {
+                        theme::TEXT_SECONDARY
+                    },
+                ))
+                .fill(off_fill)
+                .stroke(Stroke::new(1.0_f32, off_border))
+                .corner_radius(CornerRadius::same(11))
+                .min_size(vec2(38.0, 22.0)),
+            )
+            .on_hover_text("Turn LED off (#000000)")
+            .clicked()
+            && !is_off
+        {
+            "#000000".clone_into(&mut edit.text);
+            edit.last_rgb = Rgb::OFF;
+            parsed_out = Some(Rgb::OFF);
         }
     });
 

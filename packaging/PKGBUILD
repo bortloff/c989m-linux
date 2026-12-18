@@ -11,7 +11,8 @@ pkgver=0.2.0
 pkgrel=1
 pkgdesc="Linux control CLI, protocol library, and declarative profile manager for the Cloud Nine C989M (ErgoFS) keyboard"
 arch=('any')
-license=('GPL-2.0-only')
+url="https://github.com/sharivegas/c989m-linux"
+license=('MIT' 'GPL-2.0-only')
 depends=('python>=3.11')
 makedepends=(
     'python-build'
@@ -39,11 +40,15 @@ prepare() {
     # Stage a clean copy of the local checkout into $srcdir without build/VCS artifacts
     tar -C "${_repo_root}" \
         --exclude='.git' \
+        --exclude='.venv' \
         --exclude='__pycache__' \
         --exclude='*.pyc' \
         --exclude='dist' \
         --exclude='build' \
         --exclude='*.egg-info' \
+        --exclude='rust/target' \
+        --exclude='bpf/vmlinux.h' \
+        --exclude='bpf/*.o' \
         --exclude='packaging/src' \
         --exclude='packaging/pkg' \
         --exclude='packaging/*.pkg.tar.*' \
@@ -69,6 +74,17 @@ package() {
         "$pkgdir/usr/lib/udev/rules.d/70-c989m.rules"
     install -Dm644 bpf/0010-CloudNine__C989M.bpf.c \
         "$pkgdir/usr/share/c989m-linux/bpf/0010-CloudNine__C989M.bpf.c"
+    local _hdr
+    for _hdr in bpf/*.h; do
+        [[ -f "$_hdr" ]] || continue
+        [[ "$(basename "$_hdr")" == "vmlinux.h" ]] && continue
+        install -Dm644 "$_hdr" \
+            "$pkgdir/usr/share/c989m-linux/bpf/$(basename "$_hdr")"
+    done
+    install -Dm644 LICENSE \
+        "$pkgdir/usr/share/licenses/${pkgname}/LICENSE"
+    install -Dm644 README.md \
+        "$pkgdir/usr/share/doc/${pkgname}/README.md"
     install -Dm644 examples/profile.toml \
         "$pkgdir/usr/share/doc/c989m-linux/examples/profile.toml"
     install -Dm644 PROTOCOL.md \
@@ -85,5 +101,7 @@ package() {
     if [[ -f hypr/c989m-hook.sh ]]; then
         install -Dm755 hypr/c989m-hook.sh \
             "$pkgdir/usr/share/doc/c989m-linux/hypr/c989m-hook.sh"
+        install -Dm755 hypr/c989m-hook.sh \
+            "$pkgdir/usr/share/c989m-linux/hypr/c989m-hook.sh"
     fi
 }

@@ -6,7 +6,9 @@ import argparse
 import contextlib
 import io
 import math
+import os
 import pathlib
+import signal
 import tempfile
 import unittest
 from unittest import mock
@@ -691,6 +693,86 @@ class TestProbeCLI(unittest.TestCase):
         with self.assertRaises(ValueError):
             _run_probe_cli(["probe", "light", "--group", "macros", "--batch", "3"], dev=dev)
         self.assertEqual(DEFAULT_BACKUP_PATH, "~/.cache/c989m/probe-restore-0x12.bin")
+
+    def test_run_probe_light_rejects_non_finite_and_negative_hold_seconds_before_io(self) -> None:
+        batch = build_probe_batches(group="numpad")[0]
+        for bad_hold in (float("nan"), float("inf"), float("-inf"), -1.0, True):
+            with self.subTest(bad_hold=bad_hold):
+                dev = MemoryDevice.from_backup_dir(BACKUPS_DIR)
+                with tempfile.TemporaryDirectory() as tmp:
+                    bak = pathlib.Path(tmp) / "backup.bin"
+                    with self.assertRaises(ValueError):
+                        run_probe_light(
+                            dev,
+                            batch,
+                            backup_path=bak,
+                            hold_seconds=bad_hold,  # type: ignore[arg-type]
+                        )
+                    self.assertEqual(dev.reads, [])
+                    self.assertEqual(dev.writes, [])
+                    self.assertFalse(bak.exists())
+
+    def test_save_original_lighting_fsyncs_atomically(self) -> None:
+        orig = (BACKUPS_DIR / TABLES["lighting"].filename).read_bytes()
+        with tempfile.TemporaryDirectory() as tmp:
+            bak = pathlib.Path(tmp) / "probe-atomic.bin"
+            with mock.patch("c989m.protocol.os.fsync", wraps=os.fsync) as m_fsync:
+                saved, wrote_new = save_original_lighting(orig, bak)
+            self.assertEqual(saved, bak)
+            self.assertTrue(wrote_new)
+            m_fsync.assert_called_once()
+            self.assertEqual(bak.read_bytes(), orig)
+
+    def test_probe_light_defers_sigint_during_restore_and_reports_incomplete_restore(self) -> None:
+        # 1) SIGINT handler is deferred during restore write and restored afterward
+        dev = MemoryDevice.from_backup_dir(BACKUPS_DIR)
+        orig = bytes(dev.read_table(LIGHTING_READ_OP))
+        dev.writes.clear()
+        orig_handler = signal.getsignal(signal.SIGINT)
+        seen_restore_handler = []
+
+        orig_write = dev.write_table
+
+        def _spy_write(op: int, payload: bytes) -> None:
+            if len(dev.writes) == 1:  # second write is the restore write
+                seen_restore_handler.append(signal.getsignal(signal.SIGINT))
+            orig_write(op, payload)
+
+        dev.write_table = _spy_write  # type: ignore[method-assign]
+        with tempfile.TemporaryDirectory() as tmp:
+            bak = str(pathlib.Path(tmp) / "probe-0x12.bin")
+            with mock.patch("builtins.input", side_effect=KeyboardInterrupt):
+                rc, out, _ = _run_probe_cli(
+                    ["probe", "light", "--group", "numpad", "--backup-file", bak],
+                    dev=dev,
+                )
+        self.assertEqual(rc, 130)
+        self.assertIn("Interrupted — original lighting restored.", out)
+        self.assertEqual(len(seen_restore_handler), 1)
+        self.assertIsNot(seen_restore_handler[0], orig_handler)
+        self.assertIs(signal.getsignal(signal.SIGINT), orig_handler)
+        self.assertEqual(bytes(dev.read_table(LIGHTING_READ_OP)), orig)
+
+        # 2) If restore itself is interrupted (or never runs), CLI must NOT claim restored
+        class InterruptOnRestoreDevice(MemoryDevice):
+            def write_table(self, write_op: int, payload: bytes) -> None:
+                if len(self.writes) >= 1:
+                    raise KeyboardInterrupt()
+                super().write_table(write_op, payload)
+
+        bad_dev = InterruptOnRestoreDevice.from_backup_dir(BACKUPS_DIR)
+        with tempfile.TemporaryDirectory() as tmp:
+            bak = str(pathlib.Path(tmp) / "probe-incomplete.bin")
+            with mock.patch("builtins.input", side_effect=KeyboardInterrupt):
+                rc2, out2, _ = _run_probe_cli(
+                    ["probe", "light", "--group", "numpad", "--backup-file", bak],
+                    dev=bad_dev,
+                )
+        self.assertEqual(rc2, 130)
+        self.assertNotIn("original lighting restored", out2)
+        self.assertIn("did NOT complete", out2)
+        self.assertIn(bak, out2)
+        self.assertIs(signal.getsignal(signal.SIGINT), orig_handler)
 
 
 if __name__ == "__main__":

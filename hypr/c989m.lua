@@ -5,7 +5,7 @@
 -- Lua configs (falls back cleanly when the `HLDE` global table is absent).
 --
 -- Activation (symlink or copy — never touches conf.d/):
---   ln -s /home/sharivegas/dev/c989m-linux/hypr/c989m.lua \
+--   ln -s /path/to/c989m-linux/hypr/c989m.lua \
 --         ~/.config/hypr/custom.d/regular/c989m.lua
 --
 -- Onboard keymap prerequisite (`PROTOCOL.md` / `examples/profile.toml`):
@@ -42,8 +42,9 @@ local function file_exists(path)
     end
     local f = io.open(path, "r")
     if f then
+        local data, err = f:read(0)
         f:close()
-        return true
+        return data ~= nil or err == nil
     end
     return false
 end
@@ -56,9 +57,25 @@ local function detect_script_dir()
     if type(debug) == "table" and type(debug.getinfo) == "function" then
         local info = debug.getinfo(1, "S")
         if info and type(info.source) == "string" and info.source:sub(1, 1) == "@" then
-            local dir = info.source:sub(2):match("^(.*)/[^/]+$")
+            local src = info.source:sub(2)
+            local resolved = src
+            if type(io) == "table" and type(io.popen) == "function" then
+                local p = io.popen("readlink -f " .. shell_quote(src) .. " 2>/dev/null")
+                if p then
+                    local out = p:read("*l")
+                    p:close()
+                    if type(out) == "string" and out ~= "" then
+                        resolved = out
+                    end
+                end
+            end
+            local dir = resolved:match("^(.*)/[^/]+$")
             if dir and dir ~= "" then
                 return dir
+            end
+            local fallback_dir = src:match("^(.*)/[^/]+$")
+            if fallback_dir and fallback_dir ~= "" then
+                return fallback_dir
             end
         end
     end
@@ -157,7 +174,7 @@ local function resolve_hook_script()
         script_dir and (script_dir .. "/c989m-hook.sh") or nil,
         home ~= "" and (home .. "/.local/bin/c989m-hook.sh") or nil,
         home ~= "" and (home .. "/.config/hypr/custom.d/regular/c989m-hook.sh") or nil,
-        home ~= "" and (home .. "/dev/c989m-linux/hypr/c989m-hook.sh") or nil
+        "/usr/share/c989m-linux/hypr/c989m-hook.sh"
     )
 end
 
@@ -167,16 +184,14 @@ local function resolve_c989mctl()
     end
     return first_existing(
         home ~= "" and (home .. "/.local/bin/c989mctl") or nil,
-        script_dir and (script_dir .. "/../c989mctl") or nil,
-        home ~= "" and (home .. "/dev/c989m-linux/c989mctl") or nil
+        script_dir and (script_dir .. "/../c989mctl") or nil
     ) or "c989mctl"
 end
 
 local function resolve_profile_path()
     return first_existing(
         config.profile_path,
-        script_dir and (script_dir .. "/../examples/profile.toml") or nil,
-        home ~= "" and (home .. "/dev/c989m-linux/examples/profile.toml") or nil
+        script_dir and (script_dir .. "/../examples/profile.toml") or nil
     ) or config.profile_path
 end
 
@@ -201,7 +216,13 @@ local function build_c989m_cmd(args)
     -- Fallback when c989m.lua is copied standalone without c989m-hook.sh:
     -- still serialize with flock if present and ignore errors if unplugged.
     local bin = shell_quote(c989mctl_bin)
-    return 'flock -w 5 "${XDG_RUNTIME_DIR:-/tmp}/c989mctl.lock" ' .. bin .. " " .. arg_str .. " >/dev/null 2>&1 || true"
+    return 'if command -v flock >/dev/null 2>&1; then '
+        .. 'lock="${C989M_LOCK_FILE:-${XDG_RUNTIME_DIR:+${XDG_RUNTIME_DIR}/c989mctl.lock}}"; '
+        .. 'lock="${lock:-/tmp/c989mctl-$(id -u).lock}"; '
+        .. 'C989M_LOCK_HELD=1 flock -w 5 "$lock" ' .. bin .. " " .. arg_str .. " >/dev/null 2>&1 || true; "
+        .. "else "
+        .. bin .. " " .. arg_str .. " >/dev/null 2>&1 || true; "
+        .. "fi"
 end
 
 local function run_c989m(args)
@@ -431,6 +452,10 @@ hl.define_submap(config.submap_name, function()
 
     hl.bind("p", function()
         local profile = resolve_profile_path()
+        if not file_exists(profile) then
+            notify("C989M: profile not found: " .. tostring(profile), "warn")
+            return
+        end
         rgb_overridden_in_submap = true
         run_c989m({ "profile", "apply", profile })
         notify("C989M: applied profile " .. profile, "ok")
@@ -486,8 +511,10 @@ end
 
 return {
     config = config,
+    script_dir = script_dir,
     hook_script = hook_script,
     c989mctl = c989mctl_bin,
+    file_exists = file_exists,
     build_c989m_cmd = build_c989m_cmd,
     gui_window_rule = gui_window_rule,
 }

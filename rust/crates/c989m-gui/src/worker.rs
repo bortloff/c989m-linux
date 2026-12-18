@@ -22,9 +22,14 @@ use crate::state::ConnectionMode;
 pub enum WorkerCmd {
     /// Attempt to open live C989M (`0c45:8006` `if00`) hardware and read all 5 tables.
     ///
-    /// On initial startup (no active backend yet), automatically falls back to offline
-    /// Demo Mode if the keyboard is unplugged or `hidraw` permissions are missing.
-    ConnectLive,
+    /// When `fallback_to_demo` is `true` (initial startup only), automatically falls back
+    /// to offline Demo Mode if the keyboard is unplugged or `hidraw` permissions are missing.
+    /// When `fallback_to_demo` is `false` (explicit user click), emits an `Error` and leaves
+    /// any existing backend untouched.
+    ConnectLive {
+        /// Fall back to offline Demo Mode if live hardware cannot be opened/read.
+        fallback_to_demo: bool,
+    },
     /// Switch the active backend to offline Demo Mode (`MemoryDevice`).
     SwitchToDemo,
     /// Re-read all 5 onboard flash tables from the active device.
@@ -67,13 +72,17 @@ pub enum WorkerCmd {
         batch: ProbeBatch,
         /// Probe brightness (`1..=6`).
         brightness: Brightness,
-        /// Recovery backup file path (`~/.cache/c989m/probe-restore-0x12.bin`).
+        /// Recovery backup file path (`~/.cache/c989m/probe-restore-0x12.bin` or `.demo.bin`).
         backup_path: PathBuf,
+        /// Active connection mode the backup path belongs to (guards Demo vs Live mixing).
+        expected_mode: ConnectionMode,
     },
     /// Restore original `0x12` lighting from the probe recovery backup file.
     ProbeRestore {
         /// Recovery backup file path.
         backup_path: PathBuf,
+        /// Active connection mode the backup path belongs to (guards Demo vs Live mixing).
+        expected_mode: ConnectionMode,
     },
     /// Run read-only host USB / `udev` / `HID-BPF` environment checks off the UI thread.
     RunDiagnostics,
@@ -136,6 +145,19 @@ pub enum WorkerEvent {
         /// Updated authoritative tables after commit.
         tables: DeviceTables,
     },
+    /// Multi-table apply committed one or more tables before failing on a later table.
+    PartialApplied {
+        /// Tables that successfully committed before the failure.
+        written: Vec<TableId>,
+        /// Authoritative device snapshot reflecting every table that actually committed.
+        tables: DeviceTables,
+        /// Short toast heading for the failing table.
+        title: String,
+        /// Error detail from the failing table.
+        detail: String,
+        /// Whether the failure disconnected the live backend.
+        disconnected: bool,
+    },
     /// Atomic 5-table `.bin` backup completed.
     BackupSaved {
         /// Destination backup directory.
@@ -156,6 +178,8 @@ pub enum WorkerEvent {
     },
     /// Matrix Probe batch was flashed after persisting the recovery backup.
     ProbeLit {
+        /// Backend mode (`Live` or `Demo`) that owns `backup_path`.
+        mode: ConnectionMode,
         /// Persisted recovery backup path.
         backup_path: PathBuf,
         /// 1-based batch index.
@@ -283,6 +307,7 @@ pub struct HidWorker {
     event_rx: Receiver<WorkerEvent>,
     event_tx: Sender<WorkerEvent>,
     repaint: Arc<dyn Fn() + Send + Sync>,
+    shutdown_done_rx: Receiver<()>,
     join_handle: Option<JoinHandle<()>>,
 }
 
@@ -308,6 +333,7 @@ impl HidWorker {
     ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
         let (event_tx, event_rx) = mpsc::channel::<WorkerEvent>();
+        let (shutdown_done_tx, shutdown_done_rx) = mpsc::channel::<()>();
 
         let worker_tx = event_tx.clone();
         let worker_repaint = Arc::clone(&repaint);
@@ -316,6 +342,7 @@ impl HidWorker {
             .name("c989m-hid-worker".to_owned())
             .spawn(move || {
                 worker_loop(initial_backend, &cmd_rx, &worker_tx, &worker_repaint);
+                let _ = shutdown_done_tx.send(());
             })
             .ok();
 
@@ -324,6 +351,7 @@ impl HidWorker {
             event_rx,
             event_tx,
             repaint,
+            shutdown_done_rx,
             join_handle,
         }
     }
@@ -426,7 +454,13 @@ impl HidWorker {
 impl Drop for HidWorker {
     fn drop(&mut self) {
         let _ = self.cmd_tx.send(WorkerCmd::Shutdown);
-        if let Some(handle) = self.join_handle.take() {
+        // Bounded wait so a worker stalled on a 5 s flock/USB transfer never freezes UI close.
+        if self
+            .shutdown_done_rx
+            .recv_timeout(std::time::Duration::from_millis(250))
+            .is_ok()
+            && let Some(handle) = self.join_handle.take()
+        {
             let _ = handle.join();
         }
     }
@@ -505,7 +539,9 @@ fn worker_loop(
 ) {
     while let Ok(cmd) = cmd_rx.recv() {
         match cmd {
-            WorkerCmd::ConnectLive => handle_connect_live(&mut backend, tx, repaint),
+            WorkerCmd::ConnectLive { fallback_to_demo } => {
+                handle_connect_live(&mut backend, fallback_to_demo, tx, repaint);
+            }
             WorkerCmd::SwitchToDemo => handle_switch_to_demo(&mut backend, tx, repaint),
             WorkerCmd::ReadAll => handle_read_all(&mut backend, tx, repaint),
             WorkerCmd::ApplyDiff {
@@ -542,9 +578,21 @@ fn worker_loop(
                 batch,
                 brightness,
                 backup_path,
-            } => handle_probe_light(&mut backend, &batch, brightness, &backup_path, tx, repaint),
-            WorkerCmd::ProbeRestore { backup_path } => {
-                handle_probe_restore(&mut backend, &backup_path, tx, repaint);
+                expected_mode,
+            } => handle_probe_light(
+                &mut backend,
+                &batch,
+                brightness,
+                &backup_path,
+                expected_mode,
+                tx,
+                repaint,
+            ),
+            WorkerCmd::ProbeRestore {
+                backup_path,
+                expected_mode,
+            } => {
+                handle_probe_restore(&mut backend, &backup_path, expected_mode, tx, repaint);
             }
             WorkerCmd::RunDiagnostics => {
                 let diag = diagnostics::run_diagnostics();
@@ -557,11 +605,10 @@ fn worker_loop(
 
 fn handle_connect_live(
     backend: &mut Option<ActiveBackend>,
+    fallback_to_demo: bool,
     tx: &Sender<WorkerEvent>,
     repaint: &Arc<dyn Fn() + Send + Sync>,
 ) {
-    let had_backend = backend.is_some();
-
     match HidapiTransport::open() {
         Ok(transport) => {
             let detail = transport
@@ -585,9 +632,7 @@ fn handle_connect_live(
                     );
                 }
                 Err(err) => {
-                    if had_backend {
-                        handle_protocol_error(backend, &err, "Live Connect Failed", tx, repaint);
-                    } else {
+                    if fallback_to_demo {
                         let fallback_reason = format!("Demo Mode (live read failed: {err})");
                         let mut demo = ActiveBackend::Demo(Box::new(MemoryDevice::demo()));
                         let tables = demo.read_all_with_progress(&mut |_, _, _| {}).ok();
@@ -601,21 +646,21 @@ fn handle_connect_live(
                                 tables: tables.unwrap_or_else(DeviceTables::demo_baseline),
                             },
                         );
+                    } else {
+                        emit_event(
+                            tx,
+                            repaint,
+                            WorkerEvent::Error {
+                                title: "Live Connect Failed".to_owned(),
+                                detail: err.to_string(),
+                            },
+                        );
                     }
                 }
             }
         }
         Err(err) => {
-            if had_backend {
-                emit_event(
-                    tx,
-                    repaint,
-                    WorkerEvent::Error {
-                        title: "Live Hardware Unavailable".to_owned(),
-                        detail: err.to_string(),
-                    },
-                );
-            } else {
+            if fallback_to_demo {
                 let fallback_reason = match &err {
                     ProtocolError::DeviceNotFound => {
                         "Demo Mode (C989M not detected on USB)".to_owned()
@@ -635,6 +680,15 @@ fn handle_connect_live(
                         mode: ConnectionMode::Demo,
                         detail: Some(fallback_reason),
                         tables,
+                    },
+                );
+            } else {
+                emit_event(
+                    tx,
+                    repaint,
+                    WorkerEvent::Error {
+                        title: "Live Hardware Unavailable".to_owned(),
+                        detail: err.to_string(),
                     },
                 );
             }
@@ -691,6 +745,38 @@ fn handle_read_all(
             },
         ),
         Err(err) => handle_protocol_error(backend, &err, "Device Read Failed", tx, repaint),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_apply_write_failure(
+    backend: &mut Option<ActiveBackend>,
+    table: TableId,
+    written: Vec<TableId>,
+    updated_tables: DeviceTables,
+    err: &ProtocolError,
+    tx: &Sender<WorkerEvent>,
+    repaint: &Arc<dyn Fn() + Send + Sync>,
+) {
+    let title = format!("Flash Failed ({})", table.name());
+    if written.is_empty() {
+        handle_protocol_error(backend, err, &title, tx, repaint);
+    } else {
+        let disconnected = matches!(err, ProtocolError::Disconnected(_));
+        if disconnected {
+            *backend = None;
+        }
+        emit_event(
+            tx,
+            repaint,
+            WorkerEvent::PartialApplied {
+                written,
+                tables: updated_tables,
+                title,
+                detail: err.to_string(),
+                disconnected,
+            },
+        );
     }
 }
 
@@ -787,10 +873,12 @@ fn handle_apply_diff(
                 written.push(table);
             }
             Err(err) => {
-                handle_protocol_error(
+                emit_apply_write_failure(
                     backend,
+                    table,
+                    written,
+                    updated_tables,
                     &err,
-                    &format!("Flash Failed ({})", table.name()),
                     tx,
                     repaint,
                 );
@@ -981,6 +1069,7 @@ fn handle_probe_light(
     batch: &ProbeBatch,
     brightness: Brightness,
     backup_path: &std::path::Path,
+    expected_mode: ConnectionMode,
     tx: &Sender<WorkerEvent>,
     repaint: &Arc<dyn Fn() + Send + Sync>,
 ) {
@@ -995,6 +1084,21 @@ fn handle_probe_light(
         );
         return;
     };
+
+    let active_mode = active.mode();
+    if active_mode != expected_mode {
+        emit_event(
+            tx,
+            repaint,
+            WorkerEvent::Error {
+                title: "LED Tester Mode Mismatch".to_owned(),
+                detail: format!(
+                    "Refusing probe flash: requested for {expected_mode:?} but active backend is {active_mode:?}."
+                ),
+            },
+        );
+        return;
+    }
 
     emit_event(
         tx,
@@ -1014,6 +1118,7 @@ fn handle_probe_light(
             tx,
             repaint,
             WorkerEvent::ProbeLit {
+                mode: active_mode,
                 backup_path: saved_path,
                 batch_index: batch.index,
                 lighting: payload.to_vec(),
@@ -1036,6 +1141,7 @@ fn handle_probe_light(
 fn handle_probe_restore(
     backend: &mut Option<ActiveBackend>,
     backup_path: &std::path::Path,
+    expected_mode: ConnectionMode,
     tx: &Sender<WorkerEvent>,
     repaint: &Arc<dyn Fn() + Send + Sync>,
 ) {
@@ -1050,6 +1156,21 @@ fn handle_probe_restore(
         );
         return;
     };
+
+    let active_mode = active.mode();
+    if active_mode != expected_mode {
+        emit_event(
+            tx,
+            repaint,
+            WorkerEvent::Error {
+                title: "Probe Restore Blocked".to_owned(),
+                detail: format!(
+                    "Refusing probe restore: backup belongs to {expected_mode:?} but active backend is {active_mode:?}."
+                ),
+            },
+        );
+        return;
+    }
 
     emit_event(
         tx,
@@ -1239,6 +1360,7 @@ mod tests {
             batch,
             brightness: Brightness::new(4).unwrap(),
             backup_path: probe_backup.clone(),
+            expected_mode: ConnectionMode::Demo,
         });
         loop {
             match worker
@@ -1247,10 +1369,12 @@ mod tests {
             {
                 WorkerEvent::Progress { .. } => {}
                 WorkerEvent::ProbeLit {
+                    mode,
                     backup_path,
                     batch_index,
                     lighting,
                 } => {
+                    assert_eq!(mode, ConnectionMode::Demo);
                     assert_eq!(backup_path, probe_backup);
                     assert_eq!(batch_index, 1);
                     assert_ne!(lighting.as_slice(), baseline.lighting());
@@ -1282,6 +1406,7 @@ mod tests {
         // 3. Restore probe lighting from recovery backup
         worker.send(WorkerCmd::ProbeRestore {
             backup_path: probe_backup,
+            expected_mode: ConnectionMode::Demo,
         });
         loop {
             match worker
@@ -1338,5 +1463,27 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn probe_restore_blocks_mismatched_mode() {
+        let baseline = DeviceTables::demo_baseline();
+        let worker = HidWorker::spawn_headless_demo(MemoryDevice::new(baseline));
+
+        worker.send(WorkerCmd::ProbeRestore {
+            backup_path: probe::default_backup_path(),
+            expected_mode: ConnectionMode::Live,
+        });
+
+        let ev = worker
+            .recv_timeout(Duration::from_secs(2))
+            .expect("mismatch error event");
+        match ev {
+            WorkerEvent::Error { title, detail } => {
+                assert!(title.contains("Blocked"));
+                assert!(detail.contains("Live"));
+            }
+            other => panic!("expected Error for mode mismatch, got {other:?}"),
+        }
     }
 }

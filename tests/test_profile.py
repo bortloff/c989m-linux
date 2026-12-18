@@ -6,10 +6,12 @@ import argparse
 import contextlib
 import io
 import json
+import os
 import pathlib
 import tempfile
 import tomllib
 import unittest
+from unittest import mock
 
 from c989m.codec import WHEEL_NAMES, parse_key_spec, parse_wheel_func
 from c989m.profile import (
@@ -527,6 +529,45 @@ class TestProfileCLI(unittest.TestCase):
 
             prof_exp = load_profile(out_toml)
             self.assertFalse(plan_profile(dev, prof_exp).has_changes)
+
+    def test_corrupt_active_mode_id_rejected_and_atomic_export(self) -> None:
+        dev = MemoryDevice.from_backup_dir(BACKUP_DIR)
+        dev._tables[TABLES["lighting"].read_op][1088] = 0x25
+
+        # plan_profile with per_key activate=False preserves corrupt 1088 -> _diff_lighting rejects it
+        prof_pk = parse_profile_dict(
+            {"lighting": {"per_key": {"base": "keep", "activate": False, "keys": {"W": "#112233"}}}}
+        )
+        with self.assertRaises(ValueError):
+            plan_profile(dev, prof_pk)
+
+        # export_profile_dict also rejects corrupt data[1088]
+        with self.assertRaises(ValueError):
+            export_profile_dict(dev, tables=["lighting"])
+
+        # apply_profile pre-flight rejects corrupt target table before flashing earlier tables
+        dev2 = MemoryDevice.from_backup_dir(BACKUP_DIR)
+        dev2._tables[TABLES["lighting"].read_op][320] = 0xFF  # bad padding
+        prof_multi = parse_profile_dict(
+            {"wheel": {"1": {"color": "#112233"}}, "lighting": {"mode": "static", "color": "#223344"}}
+        )
+        with self.assertRaises(ValueError):
+            apply_profile(dev2, prof_multi)
+        self.assertEqual(dev2.writes, [])
+
+        # export -o uses atomic_write_text (fsync + replace)
+        ap = self._build_parser()
+        dev_ok = MemoryDevice.from_backup_dir(BACKUP_DIR)
+        with tempfile.TemporaryDirectory() as tmp:
+            out_toml = pathlib.Path(tmp) / "atomic_export.toml"
+            args_exp = ap.parse_args(["profile", "export", "-o", str(out_toml)])
+            buf = io.StringIO()
+            with mock.patch("c989m.protocol.os.fsync", wraps=os.fsync) as m_fsync, \
+                 contextlib.redirect_stdout(buf):
+                rc = cmd_profile(dev_ok, args_exp)
+            self.assertEqual(rc, 0)
+            m_fsync.assert_called_once()
+            self.assertTrue(out_toml.is_file())
 
 
 if __name__ == "__main__":

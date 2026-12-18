@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import pathlib
 import sys
 from typing import Sequence
@@ -37,10 +38,17 @@ from c989m.profile import (
     profile_needs_device,
     register_subcommand as register_profile_subcommand,
 )
-from c989m.protocol import C989MDevice, HidrawDevice, TABLES
+from c989m.protocol import (
+    C989MDevice,
+    HidrawDevice,
+    TABLES,
+    TableSpec,
+    atomic_write_bytes,
+)
 from c989m.restore import (
     cmd_restore,
     register_subcommand as register_restore_subcommand,
+    validate_table_payload,
 )
 
 
@@ -70,12 +78,27 @@ def cmd_status(dev: C989MDevice, _args: argparse.Namespace) -> int:
             label = key_slot_label(idx)
             overrides.append(f"{label}={format_key_spec(entry)}")
     print(f"Top Layer overrides ({len(overrides)}): " + (", ".join(overrides) if overrides else "none"))
+
+    fn = dev.read_table(TABLES["fn"].read_op)
+    fn_bindings = []
+    for idx in range(KEYMAP_SLOTS):
+        entry = bytes(fn[idx * 4 : idx * 4 + 4])
+        if entry not in (b"\x00\x00\x00\x00", b"\x05\x03\x00\x00"):
+            label = key_slot_label(idx)
+            fn_bindings.append(f"{label}={format_key_spec(entry)}")
+    print(f"Fn Layer active bindings ({len(fn_bindings)}): " + (", ".join(fn_bindings) if fn_bindings else "none"))
     return 0
 
 
 def cmd_rgb(dev: C989MDevice, args: argparse.Namespace) -> int:
     data = dev.read_table(TABLES["lighting"].read_op)
+    orig = bytes(data)
     mode_id = parse_mode(args.mode) if args.mode is not None else data[1088]
+    if not (1 <= mode_id <= 19 or mode_id == 0x80):
+        raise ValueError(
+            f"Invalid lighting mode id 0x{mode_id:02x} at offset 1088 "
+            "(expected 0x01..0x13 or 0x80)"
+        )
     idx = 19 if mode_id == 0x80 else (mode_id - 1)
     off = idx * 16
     rec = bytearray(data[off : off + 16])
@@ -98,9 +121,14 @@ def cmd_rgb(dev: C989MDevice, args: argparse.Namespace) -> int:
 
     data[off : off + 16] = rec
     data[1088:1104] = rec
-    dev.write_table(TABLES["lighting"].write_op, bytes(data))
+    payload = bytes(data)
+    if payload != orig:
+        dev.write_table(TABLES["lighting"].write_op, payload)
+        prefix = "Applied lighting"
+    else:
+        prefix = "Lighting unchanged (0 writes)"
     print(
-        f"Applied lighting: mode={LIGHT_NAMES.get(mode_id, hex(mode_id))} "
+        f"{prefix}: mode={LIGHT_NAMES.get(mode_id, hex(mode_id))} "
         f"color={format_rgb(rec[1], rec[2], rec[3])} rainbow={rec[8]} bri={rec[9]} spd={rec[10]}"
     )
     return 0
@@ -108,6 +136,7 @@ def cmd_rgb(dev: C989MDevice, args: argparse.Namespace) -> int:
 
 def cmd_perkey(dev: C989MDevice, args: argparse.Namespace) -> int:
     data = dev.read_table(TABLES["lighting"].read_op)
+    orig = bytes(data)
     if args.clear:
         for i in range(LED_SLOTS):
             data[512 + i * 4 : 512 + i * 4 + 4] = b"\x80\x00\x00\x00"
@@ -139,9 +168,13 @@ def cmd_perkey(dev: C989MDevice, args: argparse.Namespace) -> int:
         data[304:320] = rec
         data[1088:1104] = rec
 
-    dev.write_table(TABLES["lighting"].write_op, bytes(data))
+    payload = bytes(data)
     suffix = f" ({', '.join(updated_labels)})" if updated_labels else ""
-    print(f"Per-key lighting updated{suffix}.")
+    if payload != orig:
+        dev.write_table(TABLES["lighting"].write_op, payload)
+        print(f"Per-key lighting updated{suffix}.")
+    else:
+        print(f"Per-key lighting unchanged{suffix} (0 writes).")
     return 0
 
 
@@ -149,6 +182,7 @@ def cmd_wheel(dev: C989MDevice, args: argparse.Namespace) -> int:
     if not (1 <= args.slot <= 4):
         raise ValueError("Smart Wheel slot must be 1..4")
     data = dev.read_table(TABLES["wheel"].read_op)
+    orig = bytes(data)
     off = (args.slot - 1) * 4
     if args.func is not None:
         data[off] = parse_wheel_func(args.func)
@@ -156,12 +190,19 @@ def cmd_wheel(dev: C989MDevice, args: argparse.Namespace) -> int:
         r, g, b = parse_rgb(args.color)
         data[off + 1 : off + 4] = bytes([r, g, b])
     data[62:64] = b"\xaa\x55"
-    dev.write_table(TABLES["wheel"].write_op, bytes(data))
-    f_id, r, g, b = data[off : off + 4]
-    print(
-        f"Smart Wheel slot {args.slot} -> func={WHEEL_NAMES.get(f_id, f_id)} "
-        f"color={format_rgb(r, g, b)}"
-    )
+    payload = bytes(data)
+    f_id, r, g, b = payload[off : off + 4]
+    if payload != orig:
+        dev.write_table(TABLES["wheel"].write_op, payload)
+        print(
+            f"Smart Wheel slot {args.slot} -> func={WHEEL_NAMES.get(f_id, f_id)} "
+            f"color={format_rgb(r, g, b)}"
+        )
+    else:
+        print(
+            f"Smart Wheel slot {args.slot} unchanged (0 writes): "
+            f"func={WHEEL_NAMES.get(f_id, f_id)} color={format_rgb(r, g, b)}"
+        )
     return 0
 
 
@@ -170,31 +211,54 @@ def cmd_remap(dev: C989MDevice, args: argparse.Namespace) -> int:
     slot = resolve_key_slot(args.slot)
     entry = parse_key_spec(args.to)
     data = dev.read_table(spec.read_op)
+    orig = bytes(data)
     data[slot * 4 : slot * 4 + 4] = entry
     data[638:640] = b"\xaa\x55"
-    dev.write_table(spec.write_op, bytes(data))
+    payload = bytes(data)
     label = key_slot_label(slot)
-    print(f"Remapped {args.layer} slot {slot} ({label}) -> {format_key_spec(entry)} ({entry.hex()})")
+    if payload != orig:
+        dev.write_table(spec.write_op, payload)
+        print(f"Remapped {args.layer} slot {slot} ({label}) -> {format_key_spec(entry)} ({entry.hex()})")
+    else:
+        print(
+            f"Keymap {args.layer} slot {slot} ({label}) unchanged (0 writes): "
+            f"{format_key_spec(entry)} ({entry.hex()})"
+        )
     return 0
 
 
 def cmd_backup(dev: C989MDevice, args: argparse.Namespace) -> int:
     out_dir = pathlib.Path(args.dir).expanduser()
+    snapshots: list[tuple[TableSpec, bytes]] = []
+    for name, spec in TABLES.items():
+        raw = bytes(dev.read_table(spec.read_op))
+        res = validate_table_payload(name, raw)
+        if not res.valid:
+            raise ValueError(
+                f"Refusing to write backup: table '{name}' (04 {spec.read_op:02x}) "
+                f"failed validation: {'; '.join(res.errors)}"
+            )
+        snapshots.append((spec, raw))
+
     out_dir.mkdir(parents=True, exist_ok=True)
-    for spec in TABLES.values():
-        data = dev.read_table(spec.read_op)
+    for spec, raw in snapshots:
         path = out_dir / spec.filename
-        path.write_bytes(data)
-        print(f"Saved {len(data):4d}B -> {path}")
+        atomic_write_bytes(path, raw)
+        print(f"Saved {len(raw):4d}B -> {path}")
     return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="c989mctl", description="Cloud Nine C989M Linux controller")
     ap.add_argument("-d", "--device", help="Override /dev/hidrawX path")
+    ap.add_argument(
+        "--force-device",
+        action="store_true",
+        help="Bypass sysfs VID:PID, interface, and descriptor verification for --device",
+    )
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("status", help="Read current lighting, Smart Wheel, and Top-layer overrides")
+    sub.add_parser("status", help="Read current lighting, Smart Wheel, and Top/Fn layer bindings")
 
     p_rgb = sub.add_parser("rgb", help="Set global lighting mode, color, brightness, or speed")
     p_rgb.add_argument("-m", "--mode", help="Mode name (static, breath, spectrum, user, ...) or 1..19")
@@ -210,18 +274,25 @@ def build_parser() -> argparse.ArgumentParser:
         "--set",
         action="append",
         metavar="KEY_OR_SLOT:RRGGBB",
-        help="Set LED by key name (W, ESC, M1, ...) or slot 0..143 (repeatable)",
+        help="Set LED by key name (W, ESC, M1, ...) or slot 0..143 (use slot0..slot9 for raw numeric slots 0..9; repeatable)",
     )
     p_pk.add_argument("-b", "--brightness", type=int, help="User-mode brightness 0..6")
     p_pk.add_argument("--no-activate", action="store_true", help="Update per-key table without switching to user mode")
 
     p_wh = sub.add_parser("wheel", help="Configure Smart Wheel slot 1..4")
     p_wh.add_argument("slot", type=int, help="Wheel mode slot (1..4)")
-    p_wh.add_argument("-f", "--func", help="Function: volume, task, scroll, brightness, or 0..5")
+    p_wh.add_argument(
+        "-f",
+        "--func",
+        help="Function: volume, task, scroll, brightness, hscroll, backlight, or 0..5",
+    )
     p_wh.add_argument("-c", "--color", help="Ring LED hex color RRGGBB")
 
     p_rm = sub.add_parser("remap", help="Read-modify-write a single key slot on Top or Fn layer")
-    p_rm.add_argument("slot", help="Key name (M1..M4, COPY, ESC, CAPSLOCK, ...) or index 0..158")
+    p_rm.add_argument(
+        "slot",
+        help="Key name (M1..M4, COPY, ESC, CAPSLOCK, ...) or index 0..158 (use slot0..slot9 for raw numeric slots 0..9)",
+    )
     p_rm.add_argument("to", help="Target: f13, ctrl+shift+x, mouse:back, consumer:0x0192, blank, default, raw:XXXXXXXX")
     p_rm.add_argument("-l", "--layer", choices=["top", "fn"], default="top")
 
@@ -272,7 +343,7 @@ def dispatch(args: argparse.Namespace, dev: C989MDevice | None) -> int:
     return handlers[args.cmd](dev, args)
 
 
-def main(argv: Sequence[str] | None = None, *, device: C989MDevice | None = None) -> int:
+def run_cli(argv: Sequence[str] | None = None, *, device: C989MDevice | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
@@ -282,8 +353,43 @@ def main(argv: Sequence[str] | None = None, *, device: C989MDevice | None = None
     if device is not None:
         return dispatch(args, device)
 
-    with HidrawDevice.open(args.device) as dev:
+    with HidrawDevice.open(args.device, force_device=args.force_device) as dev:
         return dispatch(args, dev)
+
+
+def main(argv: Sequence[str] | None = None, *, device: C989MDevice | None = None) -> int:
+    try:
+        return run_cli(argv, device=device)
+    except BrokenPipeError:
+        try:
+            sys.stdout.flush()
+        except BrokenPipeError:
+            try:
+                devnull = os.open(os.devnull, os.O_WRONLY)
+                try:
+                    os.dup2(devnull, sys.stdout.fileno())
+                finally:
+                    os.close(devnull)
+            except (OSError, ValueError):
+                pass
+        return 0
+    except KeyboardInterrupt:
+        print("c989mctl: interrupted.", file=sys.stderr)
+        return 130
+    except EOFError:
+        print("c989mctl: error: unexpected end of input.", file=sys.stderr)
+        return 1
+    except PermissionError as exc:
+        print(
+            f"c989mctl: error: {exc}\n"
+            "Hint: install udev/70-c989m.rules (e.g. to /etc/udev/rules.d/70-c989m.rules) "
+            "and reload udev rules, then replug the keyboard.",
+            file=sys.stderr,
+        )
+        return 1
+    except (ValueError, OSError, RuntimeError) as exc:
+        print(f"c989mctl: error: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

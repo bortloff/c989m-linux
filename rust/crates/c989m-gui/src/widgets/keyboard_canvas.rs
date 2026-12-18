@@ -176,7 +176,7 @@ pub fn show_keyboard_canvas(ui: &mut Ui, state: &AppState, mode: CanvasMode) -> 
     let mut actions = Vec::new();
     let (bw, bh) = layout::layout_bounds();
     let avail_w = ui.available_width().max(320.0);
-    let inner_w = (avail_w - 16.0).max(304.0);
+    let inner_w = (avail_w - 18.0).max(304.0);
     let target_unit = ((inner_w - 28.0) / bw).clamp(16.0, 44.0);
     let stage_h = (target_unit * bh + 28.0).clamp(140.0, 308.0);
 
@@ -200,11 +200,16 @@ pub fn show_keyboard_canvas(ui: &mut Ui, state: &AppState, mode: CanvasMode) -> 
                 ui.allocate_exact_size(vec2(inner_w, stage_h), Sense::click_and_drag());
             let proj = CanvasProjection::fit(stage_rect);
 
-            // Handle hover hit-testing and click / drag-paint interactions.
+            // Handle hover hit-testing and click / drag-paint interactions (layer-aware).
             let hover_pos = ui.input(|i| i.pointer.hover_pos());
-            let hovered_key = hover_pos
-                .filter(|p| stage_rect.contains(*p))
-                .and_then(|p| hit_test_key(&proj, p));
+            let hovered_key = if ui.rect_contains_pointer(stage_rect)
+                && !state.show_apply_modal
+                && !state.show_setup_modal
+            {
+                hover_pos.and_then(|p| hit_test_key(&proj, p))
+            } else {
+                None
+            };
 
             handle_canvas_interaction(
                 ui,
@@ -273,86 +278,141 @@ fn handle_canvas_interaction(
             if stage_resp.clicked()
                 && let Some(pos) = stage_resp.interact_pointer_pos()
                 && let Some(key) = hit_test_key(proj, pos)
-                && !key.locked
-                && let Some(slot_raw) = key.slot
-                && let Ok(slot) = KeySlot::new(slot_raw)
             {
-                actions.push(UiAction::SelectKeySlot(Some(slot)));
-            }
-        }
-        CanvasMode::Lighting => {
-            if active_rec.mode != LightMode::UserDefine {
-                ui.ctx()
-                    .data_mut(|d| d.insert_temp(stroke_id, PaintStrokeState::default()));
-                return;
-            }
-
-            let (primary_pressed, secondary_pressed, primary_down, secondary_down, pointer_pos) =
-                ui.input(|i| {
-                    (
-                        i.pointer.primary_pressed(),
-                        i.pointer.secondary_pressed(),
-                        i.pointer.primary_down(),
-                        i.pointer.secondary_down(),
-                        i.pointer.interact_pos(),
-                    )
-                });
-
-            let mut stroke = if (primary_pressed || secondary_pressed)
-                && pointer_pos.is_some_and(|p| stage_rect.contains(p))
-            {
-                PaintStrokeState {
-                    active: true,
-                    erasing: secondary_pressed && !primary_pressed,
-                    undo_pushed: false,
-                    last_slot: None,
-                }
-            } else {
-                ui.ctx()
-                    .data_mut(|d| d.get_temp::<PaintStrokeState>(stroke_id))
-                    .unwrap_or_default()
-            };
-
-            let button_still_held = (primary_down && !stroke.erasing)
-                || (secondary_down && stroke.erasing)
-                || primary_pressed
-                || secondary_pressed;
-
-            if stroke.active
-                && button_still_held
-                && let Some(pos) = pointer_pos
-                && let Some(key) = hit_test_key(proj, pos)
-                && let Some(slot_raw) = key.slot
-                && let Ok(led_slot) = LedSlot::new(slot_raw)
-                && stroke.last_slot != Some(slot_raw)
-            {
-                if !stroke.undo_pushed {
-                    actions.push(UiAction::BeginPaintStroke);
-                    stroke.undo_pushed = true;
-                }
-                let color = if stroke.erasing {
-                    Rgb::OFF
+                if let Some(slot_raw) = key.slot
+                    && let Ok(slot) = KeySlot::new(slot_raw)
+                {
+                    actions.push(UiAction::SelectKeySlot(Some(slot)));
                 } else {
-                    state.brush_rgb
-                };
-                actions.push(UiAction::PaintKeyLed {
-                    slot: led_slot,
-                    color,
-                });
-                stroke.last_slot = Some(slot_raw);
+                    // Hardware-only key (e.g. Backlight): clear selection so previous key cannot be overwritten.
+                    actions.push(UiAction::SelectKeySlot(None));
+                }
             }
-
-            if !primary_down && !secondary_down {
-                stroke = PaintStrokeState::default();
-            }
-
-            ui.ctx().data_mut(|d| d.insert_temp(stroke_id, stroke));
         }
+        CanvasMode::Lighting => handle_lighting_canvas_interaction(
+            ui, stroke_id, stage_rect, stage_resp, proj, state, active_rec, actions,
+        ),
         CanvasMode::Probe => {
             ui.ctx()
                 .data_mut(|d| d.insert_temp(stroke_id, PaintStrokeState::default()));
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_lighting_canvas_interaction(
+    ui: &Ui,
+    stroke_id: Id,
+    stage_rect: Rect,
+    stage_resp: &egui::Response,
+    proj: &CanvasProjection,
+    state: &AppState,
+    active_rec: LightRecord,
+    actions: &mut Vec<UiAction>,
+) {
+    if active_rec.mode != LightMode::UserDefine
+        || state.is_busy()
+        || state.show_apply_modal
+        || state.show_setup_modal
+    {
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(stroke_id, PaintStrokeState::default()));
+        return;
+    }
+
+    let pointer_over_stage = ui.rect_contains_pointer(stage_rect);
+    let stage_interacted = stage_resp.is_pointer_button_down_on() || stage_resp.dragged();
+
+    let (
+        primary_pressed,
+        secondary_pressed,
+        middle_pressed,
+        alt_down,
+        primary_down,
+        secondary_down,
+        pointer_pos,
+    ) = ui.input(|i| {
+        (
+            i.pointer.primary_pressed(),
+            i.pointer.secondary_pressed(),
+            i.pointer.button_pressed(egui::PointerButton::Middle),
+            i.modifiers.alt,
+            i.pointer.primary_down(),
+            i.pointer.secondary_down(),
+            i.pointer.interact_pos(),
+        )
+    });
+
+    // Alt+Click or Middle-Click eyedropper: sample key's current LED RGB into brush_rgb.
+    let eyedropper_triggered =
+        (middle_pressed || (alt_down && primary_pressed)) && pointer_over_stage;
+    if eyedropper_triggered
+        && let Some(pos) = pointer_pos
+        && stage_rect.contains(pos)
+        && let Some(key) = hit_test_key(proj, pos)
+        && let Some(slot_raw) = key.slot
+        && let Ok(led_slot) = LedSlot::new(slot_raw)
+    {
+        let sampled = codec::read_per_key_led(state.working.lighting(), led_slot);
+        actions.push(UiAction::SetBrushColor(sampled));
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(stroke_id, PaintStrokeState::default()));
+        return;
+    }
+
+    let mut stroke = if ((primary_pressed && !alt_down) || secondary_pressed)
+        && pointer_over_stage
+        && stage_interacted
+        && pointer_pos.is_some_and(|p| stage_rect.contains(p))
+    {
+        PaintStrokeState {
+            active: true,
+            erasing: secondary_pressed && !primary_pressed,
+            undo_pushed: false,
+            last_slot: None,
+        }
+    } else {
+        ui.ctx()
+            .data_mut(|d| d.get_temp::<PaintStrokeState>(stroke_id))
+            .unwrap_or_default()
+    };
+
+    let button_still_held = (primary_down && !stroke.erasing)
+        || (secondary_down && stroke.erasing)
+        || primary_pressed
+        || secondary_pressed;
+
+    if stroke.active
+        && button_still_held
+        && pointer_over_stage
+        && stage_interacted
+        && let Some(pos) = pointer_pos
+        && let Some(key) = hit_test_key(proj, pos)
+        && let Some(slot_raw) = key.slot
+        && let Ok(led_slot) = LedSlot::new(slot_raw)
+        && stroke.last_slot != Some(slot_raw)
+    {
+        if !stroke.undo_pushed {
+            actions.push(UiAction::BeginPaintStroke);
+            stroke.undo_pushed = true;
+        }
+        let color = if stroke.erasing {
+            Rgb::OFF
+        } else {
+            state.brush_rgb
+        };
+        actions.push(UiAction::PaintKeyLed {
+            slot: led_slot,
+            color,
+        });
+        stroke.last_slot = Some(slot_raw);
+    }
+
+    if !primary_down && !secondary_down {
+        stroke = PaintStrokeState::default();
+    }
+
+    ui.ctx().data_mut(|d| d.insert_temp(stroke_id, stroke));
 }
 
 fn paint_chassis_backdrop(
@@ -626,9 +686,9 @@ fn compute_overview_visual(
     } else {
         let led_col = theme::rgb_to_color32(preview_rgb);
         (
-            Some((led_col, 32)),
-            lerp_color(theme::KEYCAP_FACE, led_col, 0.18),
-            lerp_color(theme::KEYCAP_BASE, led_col, 0.22),
+            None,
+            lerp_color(theme::KEYCAP_FACE, led_col, 0.08),
+            lerp_color(theme::KEYCAP_BASE, led_col, 0.10),
         )
     };
 
@@ -662,8 +722,6 @@ fn compute_overview_visual(
 
     let border_col = if is_hovered && !key.locked {
         theme::BORDER_STRONG
-    } else if preview_rgb != Rgb::OFF {
-        theme::with_alpha(theme::rgb_to_color32(preview_rgb), 90)
     } else {
         theme::BORDER_SUBTLE
     };
@@ -705,27 +763,29 @@ fn compute_layout_visual(
     let working_binding = key_keymap_binding(state.active_layer_table(), key);
     let snapshot_binding = key_keymap_binding(state.snapshot_layer_table(), key);
     let staged_diff = !key.locked && working_binding != snapshot_binding;
-    let selected = !key.locked
-        && key
-            .slot
-            .is_some_and(|s| state.selected_key_slot.is_some_and(|sel| sel.get() == s));
+    let selected = key
+        .slot
+        .is_some_and(|s| state.selected_key_slot.is_some_and(|sel| sel.get() == s));
 
     if key.locked {
         return KeyVisual {
             bloom: None,
             skirt_fill: Color32::from_rgb(0x2B, 0x19, 0x20),
-            face_fill: if is_hovered {
+            face_fill: if is_hovered || selected {
                 Color32::from_rgb(0x46, 0x2A, 0x33)
             } else {
                 theme::KEYCAP_LOCKED
             },
-            border: Stroke::new(1.2_f32, theme::KEYCAP_LOCKED_BORDER),
+            border: Stroke::new(
+                if selected { 1.6_f32 } else { 1.2_f32 },
+                theme::KEYCAP_LOCKED_BORDER,
+            ),
             legend_color: Color32::from_rgb(0xFD, 0xA4, 0xAF),
             sub_color: Color32::from_rgb(0xFB, 0x71, 0x85),
             primary_text: phys_primary,
             secondary_text: phys_sub,
             use_sun_icon,
-            selected_ring: false,
+            selected_ring: selected,
             staged_dot: StagedDot::None,
             remapped_bar: None,
             locked_badge: true,
@@ -1320,9 +1380,11 @@ fn render_tooltip_lighting(
                 );
             });
             ui.label(
-                RichText::new("Click/drag to paint · Right-click to erase")
-                    .font(theme::font_regular(10.5))
-                    .color(theme::TEXT_MUTED),
+                RichText::new(
+                    "Click/drag to paint · Right-click to erase · Alt/Mid-click to sample",
+                )
+                .font(theme::font_regular(10.5))
+                .color(theme::TEXT_MUTED),
             );
         }
     } else {

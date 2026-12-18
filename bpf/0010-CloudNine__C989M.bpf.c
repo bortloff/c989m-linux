@@ -25,6 +25,9 @@ HID_BPF_CONFIG(
 SEC("struct_ops/hid_rdesc_fixup")
 int BPF_PROG(c989m_fix_rdesc, struct hid_bpf_ctx *hctx)
 {
+	if (hctx->size != 79)
+		return 0;
+
 	__u8 *data = hid_bpf_get_data(hctx, 0 /* offset */, 79 /* size */);
 
 	if (!data)

@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
+import errno
 import fcntl
 import glob
+import math
 import os
 import pathlib
 import struct
+import tempfile
 import time
-from typing import Protocol
+from typing import Iterator, Protocol
 
 VID_PID = "00000C45:00008006"
 
@@ -60,20 +64,215 @@ def checksum16(payload: bytes | bytearray) -> int:
     return sum(payload) & 0xFFFF
 
 
-def find_hidraw_if0() -> str:
+def default_lock_path() -> str:
+    """Return the canonical shared HID lock file path.
+
+    Precedence (shared with Rust c989m-core and Hyprland hooks):
+    1. ``C989M_LOCK_FILE`` if set and non-empty
+    2. ``<XDG_RUNTIME_DIR>/c989mctl.lock`` if ``XDG_RUNTIME_DIR`` is set and non-empty
+    3. ``/tmp/c989mctl-<euid>.lock``
+    """
+    override = os.environ.get("C989M_LOCK_FILE", "")
+    if override:
+        return override
+    xdg_runtime = os.environ.get("XDG_RUNTIME_DIR", "")
+    if xdg_runtime:
+        return os.path.join(xdg_runtime, "c989mctl.lock")
+    return f"/tmp/c989mctl-{os.geteuid()}.lock"
+
+
+@contextlib.contextmanager
+def hid_lock(
+    lock_path: str | None = None,
+    timeout: float | None = None,
+) -> Iterator[None]:
+    """Acquire an exclusive flock around a single HID table transaction.
+
+    Skipped when ``C989M_LOCK_HELD=1`` is set in the environment (for example
+    when invoked under ``hypr/c989m-hook.sh`` which already holds the lock).
+    """
+    if os.environ.get("C989M_LOCK_HELD") == "1":
+        yield
+        return
+
+    path = lock_path or default_lock_path()
+    if timeout is None:
+        raw_timeout = os.environ.get("C989M_LOCK_TIMEOUT") or "5"
+        try:
+            timeout_s = float(raw_timeout)
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid C989M_LOCK_TIMEOUT value {raw_timeout!r}"
+            ) from exc
+    else:
+        timeout_s = float(timeout)
+    if not math.isfinite(timeout_s) or timeout_s < 0:
+        raise ValueError(f"Lock timeout must be a finite number >= 0, got {timeout_s!r}")
+
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
+    acquired = False
+    try:
+        deadline = time.monotonic() + timeout_s
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except OSError as exc:
+                if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    raise
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(
+                        f"Timed out after {timeout_s:g}s waiting for HID lock {path}"
+                    ) from exc
+                time.sleep(min(0.02, remaining))
+        yield
+    finally:
+        if acquired:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)
+
+
+def atomic_write_bytes(path: pathlib.Path, data: bytes) -> None:
+    """Atomically write bytes to ``path`` using temp file + fsync + os.replace."""
+    target = pathlib.Path(path)
+    if target.exists() and target.is_dir():
+        raise IsADirectoryError(f"Target path is a directory: {target}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=str(target.parent),
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp:
+            tmp_path = tmp.name
+            tmp.write(data)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp_path, target)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def atomic_write_text(path: pathlib.Path, text: str, encoding: str = "utf-8") -> None:
+    """Atomically write text to ``path`` using temp file + fsync + os.replace."""
+    atomic_write_bytes(path, text.encode(encoding))
+
+
+def _is_valid_if00_rdesc(raw: bytes) -> bool:
+    """Verify the 79-byte Cloud Nine C989M interface 00 HID report descriptor signature."""
+    return len(raw) == 79 and raw[59:62] in (b"\x2a\x65\x00", b"\x2a\xff\x00")
+
+
+def _hidraw_sort_key(uevent_path: str) -> tuple[int, int, str]:
+    name = os.path.basename(os.path.dirname(os.path.dirname(uevent_path)))
+    if name.startswith("hidraw") and name[6:].isdigit():
+        return (0, int(name[6:]), name)
+    return (1, 0, name)
+
+
+def find_hidraw_if0(sysfs_root: str = "/sys") -> str:
     """Locate the /dev/hidraw* node for Cloud Nine C989M interface 00."""
-    for uevent in sorted(glob.glob("/sys/class/hidraw/hidraw*/device/uevent")):
-        with open(uevent, "r", encoding="utf-8", errors="ignore") as f:
-            if VID_PID not in f.read().upper():
+    pattern = os.path.join(sysfs_root, "class", "hidraw", "hidraw*", "device", "uevent")
+    for uevent in sorted(glob.glob(pattern), key=_hidraw_sort_key):
+        try:
+            with open(uevent, "r", encoding="utf-8", errors="ignore") as f:
+                if VID_PID not in f.read().upper():
+                    continue
+            hidraw_name = os.path.basename(os.path.dirname(os.path.dirname(uevent)))
+            dev_dir = os.path.realpath(os.path.dirname(uevent))
+            iface_file = os.path.join(os.path.dirname(dev_dir), "bInterfaceNumber")
+            if not os.path.exists(iface_file):
                 continue
-        hidraw_name = uevent.split("/")[4]
-        dev_dir = os.path.realpath(os.path.dirname(uevent))
-        iface_file = os.path.join(os.path.dirname(dev_dir), "bInterfaceNumber")
-        if os.path.exists(iface_file):
             with open(iface_file, "r", encoding="utf-8") as f:
-                if f.read().strip() == "00":
-                    return f"/dev/{hidraw_name}"
+                if f.read().strip() != "00":
+                    continue
+            rdesc_file = os.path.join(dev_dir, "report_descriptor")
+            if os.path.exists(rdesc_file):
+                try:
+                    with open(rdesc_file, "rb") as rf:
+                        rdesc = rf.read()
+                except OSError:
+                    rdesc = None
+                if rdesc is not None and not _is_valid_if00_rdesc(rdesc):
+                    continue
+            return f"/dev/{hidraw_name}"
+        except OSError:
+            continue
     raise RuntimeError("C989M (0c45:8006) interface 00 not found under /dev/hidraw*")
+
+
+def verify_hidraw_device(dev_path: str, sysfs_root: str = "/sys") -> None:
+    """Verify an explicit /dev/hidraw* path belongs to a Cloud Nine C989M if00."""
+    real_dev = os.path.realpath(dev_path)
+    basename = os.path.basename(real_dev)
+    sys_dev_link = os.path.join(sysfs_root, "class", "hidraw", basename, "device")
+    if not basename.startswith("hidraw") or not os.path.exists(sys_dev_link):
+        raise ValueError(
+            f"Cannot verify hidraw device '{dev_path}' (no sysfs entry at {sys_dev_link}); "
+            "pass --force-device to override"
+        )
+
+    dev_dir = os.path.realpath(sys_dev_link)
+    uevent_file = os.path.join(dev_dir, "uevent")
+    try:
+        with open(uevent_file, "r", encoding="utf-8", errors="ignore") as f:
+            uevent_text = f.read()
+    except OSError as exc:
+        raise ValueError(
+            f"Cannot read sysfs uevent for '{dev_path}' ({uevent_file}: {exc}); "
+            "pass --force-device to override"
+        ) from exc
+    if VID_PID not in uevent_text.upper():
+        raise ValueError(
+            f"Device '{dev_path}' does not match C989M VID:PID ({VID_PID}); "
+            "pass --force-device to override"
+        )
+
+    iface_file = os.path.join(os.path.dirname(dev_dir), "bInterfaceNumber")
+    try:
+        with open(iface_file, "r", encoding="utf-8") as f:
+            iface = f.read().strip()
+    except OSError as exc:
+        raise ValueError(
+            f"Cannot read USB interface number for '{dev_path}' ({iface_file}: {exc}); "
+            "pass --force-device to override"
+        ) from exc
+    if iface != "00":
+        raise ValueError(
+            f"Device '{dev_path}' is USB interface '{iface}', expected interface '00'; "
+            "pass --force-device to override"
+        )
+
+    rdesc_file = os.path.join(dev_dir, "report_descriptor")
+    if os.path.exists(rdesc_file):
+        try:
+            with open(rdesc_file, "rb") as rf:
+                rdesc = rf.read()
+        except OSError:
+            rdesc = None
+        if rdesc is not None and not _is_valid_if00_rdesc(rdesc):
+            raise ValueError(
+                f"Device '{dev_path}' HID report descriptor ({len(rdesc)}B) does not match "
+                "Cloud Nine C989M if00 signature (expected 79B); pass --force-device to override"
+            )
 
 
 def _pkt(*head: int) -> bytes:
@@ -119,8 +318,13 @@ class HidrawDevice:
         self.path = path
 
     @classmethod
-    def open(cls, path: str | None = None) -> "HidrawDevice":
-        dev_path = path or find_hidraw_if0()
+    def open(cls, path: str | None = None, *, force_device: bool = False) -> "HidrawDevice":
+        if path is not None:
+            if not force_device:
+                verify_hidraw_device(path)
+            dev_path = path
+        else:
+            dev_path = find_hidraw_if0()
         fd = os.open(dev_path, os.O_RDWR)
         return cls(fd, dev_path)
 
@@ -139,63 +343,77 @@ class HidrawDevice:
         if read_op not in TABLES_BY_READ_OP:
             raise ValueError(f"Unsupported read opcode: 0x{read_op:02x}")
         chunks = TABLE_CHUNKS[read_op]
-        _open_session(self.fd)
-        _set_feature(self.fd, _pkt(0x04, read_op, 0, 0, 0, 0, 0, 0, chunks))
-        first = _get_feature(self.fd)
-        if first[:2] == bytes([0x04, read_op]) and first[3] == 0xFF:
-            raise RuntimeError(f"Read 04 {read_op:02x} NACK: {first[:8].hex()}")
+        with hid_lock():
+            _open_session(self.fd)
+            _set_feature(self.fd, _pkt(0x04, read_op, 0, 0, 0, 0, 0, 0, chunks))
+            first = _get_feature(self.fd)
+            if (
+                first[:2] == bytes([0x04, read_op])
+                and first[3] == 0xFF
+                and all(b == 0 for b in first[4:64])
+            ):
+                raise RuntimeError(f"Read 04 {read_op:02x} NACK: {first[:8].hex()}")
 
-        data = bytearray(first)
-        for _ in range(chunks - 1):
-            data.extend(_get_feature(self.fd))
+            data = bytearray(first)
+            for _ in range(chunks - 1):
+                data.extend(_get_feature(self.fd))
 
-        _set_feature(self.fd, _pkt(0x04, 0x02))
-        r = _get_feature(self.fd)
-        if r[:4] != b"\x04\x02\x00\x01":
-            raise RuntimeError(f"Read verify (04 02) failed: {r[:8].hex()}")
-        got = struct.unpack_from("<H", r, 4)[0]
-        exp = checksum16(data)
-        if got != exp:
-            raise RuntimeError(
-                f"Read checksum mismatch on 04 {read_op:02x}: dev=0x{got:04x} local=0x{exp:04x}"
-            )
-        return data
+            _set_feature(self.fd, _pkt(0x04, 0x02))
+            r = _get_feature(self.fd)
+            if r[:4] != b"\x04\x02\x00\x01":
+                raise RuntimeError(f"Read verify (04 02) failed: {r[:8].hex()}")
+            got = struct.unpack_from("<H", r, 4)[0]
+            exp = checksum16(data)
+            if got != exp:
+                raise RuntimeError(
+                    f"Read checksum mismatch on 04 {read_op:02x}: dev=0x{got:04x} local=0x{exp:04x}"
+                )
+            return data
 
     def write_table(self, write_op: int, payload: bytes) -> None:
         if write_op not in TABLES_BY_WRITE_OP:
             raise ValueError(f"Unsupported write opcode: 0x{write_op:02x}")
+        spec = TABLES_BY_WRITE_OP[write_op]
         expected_chunks = TABLE_CHUNKS[write_op]
         if len(payload) != expected_chunks * 64:
             raise ValueError(
                 f"Refusing write to 04 {write_op:02x}: expected {expected_chunks * 64}B, got {len(payload)}B"
             )
+        from c989m.restore import validate_table_payload
+
+        res = validate_table_payload(spec.name, payload)
+        if not res.valid:
+            raise ValueError(
+                f"Refusing write to {spec.name} (04 {write_op:02x}): validation failed: {'; '.join(res.errors)}"
+            )
 
         exp_sum = checksum16(payload)
-        _open_session(self.fd)
-        _set_feature(self.fd, _pkt(0x04, write_op, 0, 0, 0, 0, 0, 0, expected_chunks))
-        r = _get_feature(self.fd)
-        if r[:4] != bytes([0x04, write_op, 0x00, 0x01]):
-            raise RuntimeError(f"Write select (04 {write_op:02x}) failed: {r[:8].hex()}")
+        with hid_lock():
+            _open_session(self.fd)
+            _set_feature(self.fd, _pkt(0x04, write_op, 0, 0, 0, 0, 0, 0, expected_chunks))
+            r = _get_feature(self.fd)
+            if r[:4] != bytes([0x04, write_op, 0x00, 0x01]):
+                raise RuntimeError(f"Write select (04 {write_op:02x}) failed: {r[:8].hex()}")
 
-        for i in range(expected_chunks):
-            _set_feature(self.fd, payload[i * 64 : (i + 1) * 64])
+            for i in range(expected_chunks):
+                _set_feature(self.fd, payload[i * 64 : (i + 1) * 64])
 
-        _set_feature(self.fd, _pkt(0x04, 0x02))
-        r = _get_feature(self.fd)
-        if r[:4] != b"\x04\x02\x00\x01":
-            raise RuntimeError(
-                f"Write verify (04 02) failed on 04 {write_op:02x}: {r[:8].hex()} (commit aborted)"
-            )
-        got_sum = struct.unpack_from("<H", r, 4)[0]
-        if got_sum != exp_sum:
-            raise RuntimeError(
-                f"Write checksum mismatch: dev=0x{got_sum:04x} local=0x{exp_sum:04x} (commit aborted)"
-            )
+            _set_feature(self.fd, _pkt(0x04, 0x02))
+            r = _get_feature(self.fd)
+            if r[:4] != b"\x04\x02\x00\x01":
+                raise RuntimeError(
+                    f"Write verify (04 02) failed on 04 {write_op:02x}: {r[:8].hex()} (commit aborted)"
+                )
+            got_sum = struct.unpack_from("<H", r, 4)[0]
+            if got_sum != exp_sum:
+                raise RuntimeError(
+                    f"Write checksum mismatch: dev=0x{got_sum:04x} local=0x{exp_sum:04x} (commit aborted)"
+                )
 
-        _set_feature(self.fd, _pkt(0x04, 0xF0))
-        r = _get_feature(self.fd)
-        if r[:4] != b"\x04\xf0\x00\x01":
-            raise RuntimeError(f"Commit (04 f0) failed: {r[:8].hex()}")
+            _set_feature(self.fd, _pkt(0x04, 0xF0))
+            r = _get_feature(self.fd)
+            if r[:4] != b"\x04\xf0\x00\x01":
+                raise RuntimeError(f"Commit (04 f0) failed: {r[:8].hex()}")
 
 
 class MemoryDevice:
@@ -247,6 +465,13 @@ class MemoryDevice:
         if len(payload) != spec.size:
             raise ValueError(
                 f"Refusing write to 04 {write_op:02x}: expected {spec.size}B, got {len(payload)}B"
+            )
+        from c989m.restore import validate_table_payload
+
+        res = validate_table_payload(spec.name, payload)
+        if not res.valid:
+            raise ValueError(
+                f"Refusing write to {spec.name} (04 {write_op:02x}): validation failed: {'; '.join(res.errors)}"
             )
         data = bytes(payload)
         self._tables[spec.read_op] = bytearray(data)

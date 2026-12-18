@@ -26,16 +26,19 @@ enum ProfileDialog {
     New {
         name: String,
         description: String,
+        needs_focus: bool,
     },
     Duplicate {
         source: PathBuf,
         source_name: String,
         new_name: String,
+        needs_focus: bool,
     },
     Rename {
         source: PathBuf,
         source_name: String,
         new_name: String,
+        needs_focus: bool,
     },
     ConfirmDelete {
         path: PathBuf,
@@ -46,31 +49,41 @@ enum ProfileDialog {
 /// Render the Profiles library & overview workspace.
 pub fn show(ui: &mut egui::Ui, state: &AppState) -> Vec<UiAction> {
     let mut actions = Vec::new();
+    let total_w = ui.available_width().max(560.0);
+    let total_h = ui.available_height().max(320.0);
+    let sidebar_w = 272.0_f32.min(total_w * 0.30);
+    let gap = 12.0;
+    let stage_w = (total_w - sidebar_w - gap).max(320.0);
 
-    egui::SidePanel::left("profiles_library_sidebar")
-        .exact_width(272.0)
-        .resizable(false)
-        .frame(
-            Frame::NONE
-                .fill(theme::BG_PANEL)
-                .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(Margin::same(12)),
-        )
-        .show_inside(ui, |ui| {
-            show_library_sidebar(ui, state, &mut actions);
-        });
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        ui.allocate_ui_with_layout(
+            vec2(sidebar_w, total_h),
+            Layout::top_down(Align::Min),
+            |ui| {
+                ui.set_width(sidebar_w);
+                ui.set_max_width(sidebar_w);
+                Frame::NONE
+                    .fill(theme::BG_PANEL)
+                    .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::same(12))
+                    .show(ui, |ui| {
+                        let inner_w = (sidebar_w - 26.0).max(160.0);
+                        ui.set_width(inner_w);
+                        ui.set_max_width(inner_w);
+                        ui.set_min_height((total_h - 26.0).max(200.0));
+                        show_library_sidebar(ui, state, &mut actions);
+                    });
+            },
+        );
 
-    egui::CentralPanel::default()
-        .frame(Frame::NONE.inner_margin(Margin {
-            left: 12,
-            right: 0,
-            top: 0,
-            bottom: 0,
-        }))
-        .show_inside(ui, |ui| {
+        ui.allocate_ui_with_layout(vec2(stage_w, total_h), Layout::top_down(Align::Min), |ui| {
+            ui.set_width(stage_w);
+            ui.set_max_width(stage_w);
             show_overview_stage(ui, state, &mut actions);
         });
+    });
 
     actions
 }
@@ -109,6 +122,7 @@ fn show_library_sidebar(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<U
             dialog = ProfileDialog::New {
                 name: String::new(),
                 description: String::new(),
+                needs_focus: true,
             };
         }
         if pill_button(ui, "Import...", PillStyle::Secondary, false, true).clicked() {
@@ -163,18 +177,22 @@ fn show_library_sidebar(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<U
 fn show_inline_dialog(ui: &mut egui::Ui, dialog: &mut ProfileDialog, actions: &mut Vec<UiAction>) {
     let clear_dialog = match dialog {
         ProfileDialog::None => false,
-        ProfileDialog::New { name, description } => {
-            show_new_profile_dialog(ui, name, description, actions)
-        }
+        ProfileDialog::New {
+            name,
+            description,
+            needs_focus,
+        } => show_new_profile_dialog(ui, name, description, needs_focus, actions),
         ProfileDialog::Duplicate {
             source,
             source_name,
             new_name,
+            needs_focus,
         } => show_name_prompt_dialog(
             ui,
             &format!("Duplicate '{source_name}'"),
             "Duplicate",
             new_name,
+            needs_focus,
             |trimmed| {
                 actions.push(UiAction::DuplicateProfile {
                     source: source.clone(),
@@ -186,11 +204,13 @@ fn show_inline_dialog(ui: &mut egui::Ui, dialog: &mut ProfileDialog, actions: &m
             source,
             source_name,
             new_name,
+            needs_focus,
         } => show_name_prompt_dialog(
             ui,
             &format!("Rename '{source_name}'"),
             "Rename",
             new_name,
+            needs_focus,
             |trimmed| {
                 actions.push(UiAction::RenameProfile {
                     source: source.clone(),
@@ -212,9 +232,13 @@ fn show_new_profile_dialog(
     ui: &mut egui::Ui,
     name: &mut String,
     description: &mut String,
+    needs_focus: &mut bool,
     actions: &mut Vec<UiAction>,
 ) -> bool {
     let mut done = false;
+    let esc_pressed = ui.input(|i| i.key_pressed(egui::Key::Escape));
+    let enter_pressed = ui.input(|i| i.key_pressed(egui::Key::Enter));
+
     surface_card(ui, |ui| {
         ui.set_min_width(ui.available_width());
         ui.label(
@@ -223,28 +247,36 @@ fn show_new_profile_dialog(
                 .color(theme::ACCENT_CYAN),
         );
         ui.add_space(4.0);
-        ui.add(
+        let name_resp = ui.add(
             egui::TextEdit::singleline(name)
                 .hint_text("Profile name (e.g. Hyprland)")
                 .desired_width(f32::INFINITY),
         );
+        if *needs_focus {
+            name_resp.request_focus();
+            *needs_focus = false;
+        }
         ui.add_space(4.0);
-        ui.add(
+        let desc_resp = ui.add(
             egui::TextEdit::singleline(description)
                 .hint_text("Optional description")
                 .desired_width(f32::INFINITY),
         );
         ui.add_space(6.0);
         let can_save = !name.trim().is_empty();
+        let submitted_via_enter =
+            enter_pressed && can_save && (name_resp.lost_focus() || desc_resp.lost_focus());
         ui.horizontal(|ui| {
-            if pill_button(ui, "Save", PillStyle::PrimaryCyan, false, can_save).clicked() {
+            if pill_button(ui, "Save", PillStyle::PrimaryCyan, false, can_save).clicked()
+                || submitted_via_enter
+            {
                 actions.push(UiAction::NewProfile {
                     name: name.trim().to_owned(),
                     description: description.trim().to_owned(),
                 });
                 done = true;
             }
-            if pill_button(ui, "Cancel", PillStyle::Ghost, false, true).clicked() {
+            if pill_button(ui, "Cancel", PillStyle::Ghost, false, true).clicked() || esc_pressed {
                 done = true;
             }
         });
@@ -257,10 +289,14 @@ fn show_name_prompt_dialog(
     heading: &str,
     confirm_label: &str,
     new_name: &mut String,
+    needs_focus: &mut bool,
     on_confirm: impl FnOnce(String),
 ) -> bool {
     let mut done = false;
     let mut submit_name = None;
+    let esc_pressed = ui.input(|i| i.key_pressed(egui::Key::Escape));
+    let enter_pressed = ui.input(|i| i.key_pressed(egui::Key::Enter));
+
     surface_card(ui, |ui| {
         ui.set_min_width(ui.available_width());
         ui.label(
@@ -269,19 +305,26 @@ fn show_name_prompt_dialog(
                 .color(theme::ACCENT_CYAN),
         );
         ui.add_space(4.0);
-        ui.add(
+        let edit_resp = ui.add(
             egui::TextEdit::singleline(new_name)
                 .hint_text("New profile name")
                 .desired_width(f32::INFINITY),
         );
+        if *needs_focus {
+            edit_resp.request_focus();
+            *needs_focus = false;
+        }
         ui.add_space(6.0);
         let can_submit = !new_name.trim().is_empty();
+        let submitted_via_enter = enter_pressed && can_submit && edit_resp.lost_focus();
         ui.horizontal(|ui| {
-            if pill_button(ui, confirm_label, PillStyle::PrimaryCyan, false, can_submit).clicked() {
+            if pill_button(ui, confirm_label, PillStyle::PrimaryCyan, false, can_submit).clicked()
+                || submitted_via_enter
+            {
                 submit_name = Some(new_name.trim().to_owned());
                 done = true;
             }
-            if pill_button(ui, "Cancel", PillStyle::Ghost, false, true).clicked() {
+            if pill_button(ui, "Cancel", PillStyle::Ghost, false, true).clicked() || esc_pressed {
                 done = true;
             }
         });
@@ -299,6 +342,7 @@ fn show_delete_confirm_dialog(
     actions: &mut Vec<UiAction>,
 ) -> bool {
     let mut done = false;
+    let esc_pressed = ui.input(|i| i.key_pressed(egui::Key::Escape));
     surface_card(ui, |ui| {
         ui.set_min_width(ui.available_width());
         ui.label(
@@ -317,7 +361,7 @@ fn show_delete_confirm_dialog(
                 actions.push(UiAction::DeleteProfile(path.to_path_buf()));
                 done = true;
             }
-            if pill_button(ui, "Cancel", PillStyle::Ghost, false, true).clicked() {
+            if pill_button(ui, "Cancel", PillStyle::Ghost, false, true).clicked() || esc_pressed {
                 done = true;
             }
         });
@@ -382,52 +426,68 @@ fn show_profile_row(
             }
 
             ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(5.0, 4.0);
-                let load_style = if is_active {
-                    PillStyle::Secondary
-                } else {
-                    PillStyle::PrimaryCyan
-                };
-                if pill_button(ui, "Load", load_style, is_active, true)
-                    .on_hover_text(
-                        "Stage this profile into your working copy (does not auto-flash)",
-                    )
-                    .clicked()
-                {
-                    actions.push(UiAction::LoadProfileFile(entry.path.clone()));
-                }
-                if pill_button(ui, "Dup", PillStyle::Ghost, false, true)
-                    .on_hover_text("Duplicate profile")
-                    .clicked()
-                {
-                    *dialog = ProfileDialog::Duplicate {
-                        source: entry.path.clone(),
-                        source_name: entry.name.clone(),
-                        new_name: format!("{} Copy", entry.name),
-                    };
-                }
-                if pill_button(ui, "Ren", PillStyle::Ghost, false, true)
-                    .on_hover_text("Rename profile")
-                    .clicked()
-                {
-                    *dialog = ProfileDialog::Rename {
-                        source: entry.path.clone(),
-                        source_name: entry.name.clone(),
-                        new_name: entry.name.clone(),
-                    };
-                }
-                if pill_button(ui, "Del", PillStyle::Danger, false, true)
-                    .on_hover_text("Delete profile file")
-                    .clicked()
-                {
-                    *dialog = ProfileDialog::ConfirmDelete {
-                        path: entry.path.clone(),
-                        name: entry.name.clone(),
-                    };
-                }
-            });
+            show_profile_row_actions(ui, entry, is_active, dialog, actions);
         });
+}
+
+fn show_profile_row_actions(
+    ui: &mut egui::Ui,
+    entry: &ProfileEntry,
+    is_active: bool,
+    dialog: &mut ProfileDialog,
+    actions: &mut Vec<UiAction>,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(5.0, 4.0);
+        let load_style = if is_active {
+            PillStyle::Secondary
+        } else {
+            PillStyle::PrimaryCyan
+        };
+        if pill_button(ui, "Load", load_style, is_active, true)
+            .on_hover_text("Stage this profile into your working copy (does not auto-flash)")
+            .clicked()
+        {
+            actions.push(UiAction::LoadProfileFile(entry.path.clone()));
+        }
+        if pill_button(ui, "Update", PillStyle::Secondary, false, true)
+            .on_hover_text("Overwrite this saved profile with the current staged workspace")
+            .clicked()
+        {
+            actions.push(UiAction::UpdateProfile(entry.path.clone()));
+        }
+        if pill_button(ui, "Dup", PillStyle::Ghost, false, true)
+            .on_hover_text("Duplicate profile")
+            .clicked()
+        {
+            *dialog = ProfileDialog::Duplicate {
+                source: entry.path.clone(),
+                source_name: entry.name.clone(),
+                new_name: format!("{} Copy", entry.name),
+                needs_focus: true,
+            };
+        }
+        if pill_button(ui, "Ren", PillStyle::Ghost, false, true)
+            .on_hover_text("Rename profile")
+            .clicked()
+        {
+            *dialog = ProfileDialog::Rename {
+                source: entry.path.clone(),
+                source_name: entry.name.clone(),
+                new_name: entry.name.clone(),
+                needs_focus: true,
+            };
+        }
+        if pill_button(ui, "Del", PillStyle::Danger, false, true)
+            .on_hover_text("Delete profile file")
+            .clicked()
+        {
+            *dialog = ProfileDialog::ConfirmDelete {
+                path: entry.path.clone(),
+                name: entry.name.clone(),
+            };
+        }
+    });
 }
 
 fn show_overview_stage(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<UiAction>) {
@@ -438,8 +498,8 @@ fn show_overview_stage(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<Ui
         .id_salt("profiles_overview_bottom")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            let avail = ui.available_width();
-            if avail >= 760.0 {
+            let avail = (ui.available_width() - 8.0).max(320.0);
+            if avail >= 720.0 {
                 let gap = 10.0;
                 let left_w = ((avail - gap) * 0.42).floor();
                 let right_w = (avail - gap - left_w).max(240.0);
@@ -473,7 +533,7 @@ fn show_overview_stage(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<Ui
 fn show_workspace_summary_card(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<UiAction>) {
     let rec = state.active_light_record();
     let top_overrides = count_overridden_slots(state.working.top());
-    let fn_overrides = count_overridden_slots(state.working.fn_layer());
+    let fn_active = count_active_fn_slots(state.working.fn_layer());
     let lit_leds = count_lit_leds(state.working.lighting());
 
     section_card(
@@ -519,7 +579,7 @@ fn show_workspace_summary_card(ui: &mut egui::Ui, state: &AppState, actions: &mu
             key_value_row(
                 ui,
                 "Custom Key Bindings",
-                &format!("Top: {top_overrides}  ·  Fn: {fn_overrides}"),
+                &format!("Top: {top_overrides}  ·  Fn: {fn_active}"),
                 true,
             );
 
@@ -587,9 +647,35 @@ fn count_overridden_slots(table: &[u8; 640]) -> usize {
         .count()
 }
 
+fn count_active_fn_slots(table: &[u8; 640]) -> usize {
+    (0..KEYMAP_SLOTS)
+        .filter_map(|idx| u8::try_from(idx).ok().and_then(|s| KeySlot::new(s).ok()))
+        .filter(|&slot| {
+            !matches!(
+                codec::read_key_binding(table, slot),
+                KeyBinding::Default | KeyBinding::Blank
+            )
+        })
+        .count()
+}
+
 fn count_lit_leds(table: &[u8; 1152]) -> usize {
     (0..LED_SLOTS)
         .filter_map(|idx| u8::try_from(idx).ok().and_then(|s| LedSlot::new(s).ok()))
         .filter(|&slot| codec::read_per_key_led(table, slot) != Rgb::OFF)
         .count()
+}
+
+#[cfg(test)]
+mod tests {
+    use c989m_core::DeviceTables;
+
+    use super::*;
+
+    #[test]
+    fn stock_fn_layer_reports_seven_active_non_blank_bindings() {
+        let base = DeviceTables::demo_baseline();
+        assert_eq!(count_overridden_slots(base.top()), 8);
+        assert_eq!(count_active_fn_slots(base.fn_layer()), 7);
+    }
 }

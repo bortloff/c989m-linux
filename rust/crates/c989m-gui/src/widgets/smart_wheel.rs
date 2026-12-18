@@ -545,6 +545,7 @@ fn paint_slot_card(
                         for func in WheelFunc::ALL {
                             if ui
                                 .selectable_value(&mut current_func, func, func.display_name())
+                                .on_hover_text(wheel_func_tooltip(func))
                                 .clicked()
                             {
                                 actions.push(UiAction::SelectWheelSlot(idx));
@@ -563,6 +564,19 @@ fn paint_slot_card(
             }
         });
     });
+}
+
+const fn wheel_func_tooltip(func: WheelFunc) -> &'static str {
+    match func {
+        WheelFunc::Volume => "System audio volume control",
+        WheelFunc::TaskSwitcher => {
+            "Emits Alt+Tab (on Hyprland/Sway, bind Alt+Tab to your window switcher)"
+        }
+        WheelFunc::VerticalScroll => "Vertical mouse wheel scroll",
+        WheelFunc::Brightness => "Monitor / laptop display brightness",
+        WheelFunc::HorizontalScroll => "Horizontal scroll (HID AC Pan)",
+        WheelFunc::KeyboardBacklight => "Cloud Nine C989M keyboard LED brightness",
+    }
 }
 
 #[cfg(test)]
@@ -624,7 +638,7 @@ mod tests {
                 "Volume",
                 "Task Switcher",
                 "Vertical Scroll",
-                "Brightness",
+                "Display Brightness",
                 "Horizontal Scroll",
                 "Keyboard Backlight",
             ]

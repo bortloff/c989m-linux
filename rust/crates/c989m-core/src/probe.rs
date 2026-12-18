@@ -236,16 +236,69 @@ pub enum ProbeError {
     Io(#[from] std::io::Error),
 }
 
-/// Resolve the default recovery backup path (`~/.cache/c989m/probe-restore-0x12.bin`).
+fn fallback_tmp_backup_path(filename: &str) -> PathBuf {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(meta) = fs::metadata("/proc/self") {
+            let uid = meta.uid();
+            return PathBuf::from(format!("/tmp/c989m-{uid}-{filename}"));
+        }
+    }
+    PathBuf::from(format!("/tmp/c989m-{filename}"))
+}
+
+/// Resolve the default live-hardware recovery backup path (`~/.cache/c989m/probe-restore-0x12.bin`).
 pub fn default_backup_path() -> PathBuf {
     directories::BaseDirs::new().map_or_else(
-        || PathBuf::from("/tmp/c989m-probe-restore-0x12.bin"),
+        || fallback_tmp_backup_path("probe-restore-0x12.bin"),
         |base| {
             base.cache_dir()
                 .join("c989m")
                 .join("probe-restore-0x12.bin")
         },
     )
+}
+
+/// Resolve the separate Demo-mode recovery backup path (`~/.cache/c989m/probe-restore-0x12.demo.bin`).
+pub fn demo_backup_path() -> PathBuf {
+    directories::BaseDirs::new().map_or_else(
+        || fallback_tmp_backup_path("probe-restore-0x12.demo.bin"),
+        |base| {
+            base.cache_dir()
+                .join("c989m")
+                .join("probe-restore-0x12.demo.bin")
+        },
+    )
+}
+
+/// Resolve the session checksum sidecar path paired with a probe recovery backup.
+pub fn probe_hash_sidecar_path(backup_path: &Path) -> PathBuf {
+    let mut os = backup_path.as_os_str().to_os_string();
+    os.push(".probe-hash");
+    PathBuf::from(os)
+}
+
+fn lighting_fingerprint(data: &[u8; 1152]) -> String {
+    // 128-bit FNV-1a digest (zero external deps, deterministic across platforms).
+    const OFFSET_BASIS: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+    let mut hash = OFFSET_BASIS;
+    for &byte in data {
+        hash ^= u128::from(byte);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    format!("{hash:032x}")
+}
+
+fn sidecar_matches_current(backup_path: &Path, current: &[u8; 1152]) -> bool {
+    let sidecar = probe_hash_sidecar_path(backup_path);
+    let Ok(recorded) = fs::read_to_string(sidecar) else {
+        return false;
+    };
+    recorded
+        .trim()
+        .eq_ignore_ascii_case(&lighting_fingerprint(current))
 }
 
 fn validate_batch_size(batch_size: usize) -> Result<(), ProbeError> {
@@ -514,24 +567,41 @@ fn to_lighting_array(raw: &[u8]) -> Result<[u8; 1152], ProbeError> {
 }
 
 /// Save original lighting backup, build probe table, and flash `0x13`.
+///
+/// Uses a `.probe-hash` sidecar alongside `backup_path` to distinguish multi-batch
+/// probing in the same session (which preserves the original backup) from a later
+/// session after the user changed their keyboard lighting (which refreshes the
+/// backup with the new lighting instead of keeping a stale old backup).
 pub fn light_probe_batch<D: TableDevice>(
     dev: &mut D,
     batch: &ProbeBatch,
     brightness: Brightness,
     backup_path: impl AsRef<Path>,
 ) -> Result<(PathBuf, [u8; 1152]), ProbeError> {
+    let backup_ref = backup_path.as_ref();
     let current_raw = dev.read_table(TableId::Lighting)?;
     let current = to_lighting_array(&current_raw)?;
     let probe_payload = build_probe_lighting(&current, batch, brightness)?;
 
-    // Always preserve any existing valid recovery backup so multi-batch probes never clobber original lighting!
-    let (saved_path, _) = save_original_lighting(&current, backup_path, false)?;
+    // Preserve an existing valid recovery backup ONLY when the device's current lighting
+    // matches our last probe payload checksum sidecar (i.e. sequential batches of one session).
+    // If the user changed their keyboard's lighting in a later session, overwrite the stale
+    // backup so restore never rolls back their newer lighting.
+    let preserve_existing =
+        is_valid_lighting_backup_file(backup_ref) && sidecar_matches_current(backup_ref, &current);
+    let (saved_path, _) = save_original_lighting(&current, backup_ref, !preserve_existing)?;
 
     // Re-read and verify saved recovery backup on disk before flashing 0x13.
     let persisted = fs::read(&saved_path)?;
     validation::ensure_valid(TableId::Lighting, &persisted)?;
 
     dev.write_table(TableId::Lighting, &probe_payload, false)?;
+
+    // Record the flashed probe payload's fingerprint so subsequent batches preserve `saved_path`.
+    let sidecar = probe_hash_sidecar_path(&saved_path);
+    let digest = format!("{}\n", lighting_fingerprint(&probe_payload));
+    atomic_write(&sidecar, digest.as_bytes())?;
+
     Ok((saved_path, probe_payload))
 }
 
@@ -551,19 +621,19 @@ pub fn restore_probe_lighting<D: TableDevice>(
     let backup = to_lighting_array(&raw)?;
 
     let current = dev.read_table(TableId::Lighting)?;
-    if current.as_slice() == backup.as_slice() {
-        if remove_backup {
-            let _ = fs::remove_file(target);
-        }
-        return Ok((false, backup));
-    }
+    let wrote = if current.as_slice() == backup.as_slice() {
+        false
+    } else {
+        dev.write_table(TableId::Lighting, &backup, true)?;
+        true
+    };
 
-    dev.write_table(TableId::Lighting, &backup, true)?;
     if remove_backup {
         let _ = fs::remove_file(target);
+        let _ = fs::remove_file(probe_hash_sidecar_path(target));
     }
 
-    Ok((true, backup))
+    Ok((wrote, backup))
 }
 
 #[cfg(test)]
@@ -720,18 +790,70 @@ mod tests {
         assert_eq!(dev.writes().len(), 1);
         assert!(backup_path.is_file());
 
-        // Second restore when already matching skips write (0 writes) and removes backup when requested
+        // Second restore when already matching skips write (0 writes) and removes backup + sidecar when requested
         dev.clear_log();
         let (wrote_again, _) = restore_probe_lighting(&mut dev, &backup_path, true).unwrap();
         assert!(!wrote_again);
         assert_eq!(dev.writes(), []);
         assert!(!backup_path.exists());
+        assert!(!probe_hash_sidecar_path(&backup_path).exists());
 
         // Missing backup returns BackupNotFound
         assert!(matches!(
             restore_probe_lighting(&mut dev, &backup_path, false),
             Err(ProbeError::BackupNotFound(_))
         ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn demo_backup_path_is_separate_and_sidecar_refreshes_stale_backup_after_external_lighting_change()
+     {
+        assert_ne!(default_backup_path(), demo_backup_path());
+        assert!(
+            demo_backup_path()
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|name| name.contains(".demo."))
+        );
+
+        let dir = temp_dir("stale-sidecar");
+        let backup_path = dir.join("probe-restore-0x12.bin");
+        let sidecar_path = probe_hash_sidecar_path(&backup_path);
+
+        let mut dev = MemoryDevice::demo();
+        let lighting_a = *dev.tables().lighting();
+        let b1 = build_probe_batches_for_slots(&[LedSlot::new(32).unwrap()], 6)
+            .unwrap()
+            .remove(0);
+
+        // Session 1: probes lighting A, creating backup(A) + sidecar(probe1).
+        light_probe_batch(&mut dev, &b1, Brightness::new(5).unwrap(), &backup_path).unwrap();
+        assert_eq!(fs::read(&backup_path).unwrap().as_slice(), &lighting_a);
+        assert!(sidecar_path.is_file());
+
+        // Later session: user manually changes keyboard lighting to B without restoring the old probe backup.
+        let mut lighting_b = lighting_a;
+        lighting_b[512 + 39 * 4 + 1] = 0x11;
+        lighting_b[512 + 39 * 4 + 2] = 0x22;
+        lighting_b[512 + 39 * 4 + 3] = 0x33;
+        dev.write_table(TableId::Lighting, &lighting_b, false)
+            .unwrap();
+
+        // Session 2: next probe sees current lighting B != sidecar(probe1), so it saves B (not stale A!).
+        let b2 = build_probe_batches_for_slots(&[LedSlot::new(34).unwrap()], 6)
+            .unwrap()
+            .remove(0);
+        light_probe_batch(&mut dev, &b2, Brightness::new(4).unwrap(), &backup_path).unwrap();
+        assert_eq!(fs::read(&backup_path).unwrap().as_slice(), &lighting_b);
+
+        // Restoring now restores B, preserving the user's newer lighting!
+        let (wrote, restored) = restore_probe_lighting(&mut dev, &backup_path, true).unwrap();
+        assert!(wrote);
+        assert_eq!(restored, lighting_b);
+        assert!(!backup_path.exists());
+        assert!(!sidecar_path.exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

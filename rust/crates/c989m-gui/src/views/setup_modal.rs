@@ -1,13 +1,13 @@
 //! Native Linux Setup Checklist modal: live USB `0c45:8006`, `udev` `hidraw`, and
 //! `F13`–`F24` `udev-hid-bpf` diagnostics with copyable shell commands and one-click Re-check.
 
-use c989m_core::{CheckStatus, DiagnosticCheck};
+use c989m_core::{CheckStatus, DiagnosticCheck, HostDiagnostics};
 use egui::{
     Align, Align2, Area, Color32, Context, CornerRadius, Frame, Id, Layout, Margin, Order,
     RichText, ScrollArea, Sense, Stroke, Vec2,
 };
 
-use crate::state::{AppState, UiAction};
+use crate::state::{AppState, ConnectionMode, UiAction};
 use crate::theme::{self, IconKind};
 use crate::widgets::chrome::{
     BadgeTone, PillStyle, pill_button, pill_icon_button, status_badge, surface_card,
@@ -113,6 +113,28 @@ fn show_diagnostics_body(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<
         });
         return;
     };
+
+    if diag.is_ready() && state.connection != ConnectionMode::Live {
+        Frame::NONE
+            .fill(theme::with_alpha(theme::ACCENT_CYAN, 20))
+            .stroke(Stroke::new(
+                1.0_f32,
+                theme::with_alpha(theme::ACCENT_CYAN, 130),
+            ))
+            .corner_radius(CornerRadius::same(7))
+            .inner_margin(Margin::symmetric(10, 7))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(
+                    RichText::new(
+                        "Hardware checks passed — click Connect to Keyboard below to switch to Live Hardware.",
+                    )
+                    .font(theme::font_semibold(12.0))
+                    .color(theme::ACCENT_CYAN),
+                );
+            });
+        ui.add_space(8.0);
+    }
 
     for check in &diag.checks {
         show_check_card(ui, check, actions);
@@ -238,6 +260,12 @@ fn show_copyable_command_box(ui: &mut egui::Ui, command: &str, actions: &mut Vec
 }
 
 fn show_footer(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<UiAction>) {
+    let can_connect_live = state
+        .diagnostics
+        .as_ref()
+        .is_some_and(HostDiagnostics::is_ready)
+        && state.connection != ConnectionMode::Live;
+
     ui.horizontal(|ui| {
         ui.label(
             RichText::new("Zero privilege escalation: never invokes sudo or modifies /etc.")
@@ -246,15 +274,35 @@ fn show_footer(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<UiAction>)
         );
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if can_connect_live
+                && pill_icon_button(
+                    ui,
+                    IconKind::Flash,
+                    "Connect to Keyboard",
+                    PillStyle::PrimaryCyan,
+                    !state.is_busy(),
+                )
+                .on_hover_text("Switch from Demo Mode to Live Hardware and read onboard tables")
+                .clicked()
+            {
+                actions.push(UiAction::ConnectLive);
+                actions.push(UiAction::CloseSetupModal);
+            }
+
             if pill_button(ui, "Close", PillStyle::Secondary, false, true).clicked() {
                 actions.push(UiAction::CloseSetupModal);
             }
 
+            let recheck_style = if can_connect_live {
+                PillStyle::Secondary
+            } else {
+                PillStyle::PrimaryCyan
+            };
             if pill_icon_button(
                 ui,
                 IconKind::Refresh,
                 "Re-check",
-                PillStyle::PrimaryCyan,
+                recheck_style,
                 !state.is_busy(),
             )
             .clicked()

@@ -29,14 +29,14 @@ base = "clear"
 activate = false
 
 [lighting.per_key.keys]
-# Guaranteed anchor names (W/A/S/D) or numeric LED slot indices (0..143).
+# Any of the 114 hardware-verified key names (see `c989mctl keys`) or numeric LED slot indices (0..143).
 # Use "off" to turn off a specific key after filling.
 W = "#ffffff"
 A = "#ffffff"
 S = "#ffffff"
 D = "#ffffff"
 
-# Smart Wheel slots 1..4: func = volume | task | scroll | brightness | 0..5
+# Smart Wheel slots 1..4: func = volume, task, scroll, brightness, hscroll, backlight, or 0..5
 [wheel.1]
 func = "volume"
 color = "#ffffff"
@@ -73,10 +73,12 @@ CUT = "f20"
 # Shorthand flat form is also supported (defaults to base = "keep"):
 #
 # [keymap.fn]
-# 2 = "consumer:0x0183"
-# 3 = "consumer:0x00cd"
+# F1 = "consumer:0x0183"
+# F2 = "consumer:0x00cd"
 
 # Optional System Settings (`0x16`/`0x17`) — omitted by default so settings table is untouched.
+# Caution: individual settings bytes are unverified on firmware 1.82.0.0; keep this section
+# omitted unless restoring a known backup.
 #
 # [settings]
 # bytes = { "0" = 0 }

@@ -7,7 +7,7 @@ use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use c989m_core::{CheckStatus, HostDiagnostics, KeySlot, ProbeGroup, WheelSlotIndex};
+use c989m_core::{HostDiagnostics, KeySlot, ProbeGroup, WheelSlotIndex};
 use egui::{
     Align, Align2, Color32, CornerRadius, Frame, Key, Layout, Margin, Order, RichText, Sense,
     Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
@@ -69,7 +69,9 @@ impl C989mApp {
         } else if start_demo {
             worker.send(WorkerCmd::SwitchToDemo);
         } else {
-            worker.send(WorkerCmd::ConnectLive);
+            worker.send(WorkerCmd::ConnectLive {
+                fallback_to_demo: true,
+            });
         }
 
         let screenshot = config.screenshot_dir.map(ScreenshotDriver::new);
@@ -116,10 +118,14 @@ impl C989mApp {
 
     fn handle_shortcuts(&self, ctx: &egui::Context, actions: &mut Vec<UiAction>) {
         let wants_kb = ctx.wants_keyboard_input();
+        let modal_open = self.state.show_apply_modal || self.state.show_setup_modal;
 
         let (pressed_undo, pressed_esc) = ctx.input(|i| {
-            let undo =
-                !wants_kb && i.modifiers.command && !i.modifiers.shift && i.key_pressed(Key::Z);
+            let undo = !wants_kb
+                && !modal_open
+                && i.modifiers.command
+                && !i.modifiers.shift
+                && i.key_pressed(Key::Z);
             let esc = i.key_pressed(Key::Escape);
             (undo, esc)
         });
@@ -130,10 +136,14 @@ impl C989mApp {
 
         if pressed_esc {
             if self.state.show_apply_modal {
-                actions.push(UiAction::CloseApplyModal);
+                if !self.state.is_busy() {
+                    actions.push(UiAction::CloseApplyModal);
+                }
             } else if self.state.show_setup_modal {
                 actions.push(UiAction::CloseSetupModal);
-            } else if self.state.pending_restore_preview.is_some() {
+            } else if self.state.active_tab == NavTab::System
+                && self.state.pending_restore_preview.is_some()
+            {
                 actions.push(UiAction::CancelRestorePreview);
             }
         }
@@ -215,10 +225,15 @@ impl C989mApp {
 
         let has_changes = self.state.cached_diff.has_changes();
         let is_busy = self.state.is_busy();
+        let can_apply = has_changes && !is_busy && self.state.is_connected();
 
         // Primary Apply / Review & Apply CTA
         let apply_label = primary_apply_label(&self.state, compact);
-        let apply_tooltip = if self.state.skip_apply_confirm {
+        let apply_tooltip = if !self.state.is_connected() {
+            "Connect to live hardware or switch to Demo Mode before flashing"
+        } else if self.state.connection == ConnectionMode::Demo {
+            "Simulate applying changed tables in Demo Mode (nothing is written to hardware)"
+        } else if self.state.skip_apply_confirm {
             "Flash only changed tables directly (Review & Apply dialog skipped; re-enable in System)"
         } else {
             "Review per-table diffs and flash only changed tables"
@@ -228,7 +243,7 @@ impl C989mApp {
             IconKind::Flash,
             apply_label,
             PillStyle::PrimaryMagenta,
-            has_changes && !is_busy,
+            can_apply,
         )
         .on_hover_text(apply_tooltip)
         .clicked()
@@ -285,6 +300,7 @@ impl C989mApp {
         let (status_label, status_tone) = hardware_status_pill(
             self.state.connection,
             self.state.diagnostics.as_ref(),
+            self.state.live_fallback_error,
             ultra_compact,
         );
         let tooltip = self.state.connection_detail.as_deref().map_or_else(
@@ -443,9 +459,15 @@ impl eframe::App for C989mApp {
     }
 }
 
-/// Primary top-bar CTA label reflecting `skip_apply_confirm` and compact header width.
+/// Primary top-bar CTA label reflecting Demo Mode, `skip_apply_confirm`, and compact header width.
 pub(crate) const fn primary_apply_label(state: &AppState, compact: bool) -> &'static str {
-    if compact {
+    if matches!(state.connection, ConnectionMode::Demo) {
+        if compact {
+            "Simulate (Demo)"
+        } else {
+            "Simulate Apply"
+        }
+    } else if compact {
         "Apply"
     } else if state.skip_apply_confirm {
         "Apply Changes"
@@ -479,6 +501,7 @@ const fn nav_tab_icon(tab: NavTab) -> IconKind {
 fn hardware_status_pill(
     mode: ConnectionMode,
     diagnostics: Option<&HostDiagnostics>,
+    live_fallback_error: bool,
     compact: bool,
 ) -> (&'static str, BadgeTone) {
     match mode {
@@ -501,10 +524,8 @@ fn hardware_status_pill(
             }
         }
         ConnectionMode::Demo => {
-            let permission_issue = diagnostics.is_some_and(|d| {
-                d.usb_present == CheckStatus::Ok && d.hidraw_access == CheckStatus::Error
-            });
-            if permission_issue {
+            let needs_attention = live_fallback_error || diagnostics.is_some_and(|d| !d.is_ready());
+            if needs_attention {
                 (
                     if compact {
                         "Attention"
@@ -887,17 +908,23 @@ mod tests {
     use crate::state::KeyLayer;
 
     #[test]
-    fn primary_apply_cta_respects_skip_apply_confirm_setting() {
+    fn primary_apply_cta_respects_demo_mode_and_skip_apply_confirm_setting() {
         let mut state = AppState::new_demo();
         assert!(!state.skip_apply_confirm);
         assert!(state.verify_readback);
 
-        assert_eq!(primary_apply_label(&state, false), "Review & Apply");
-        assert_eq!(primary_apply_label(&state, true), "Apply");
+        // Demo Mode uses honest Simulate labels
+        assert_eq!(primary_apply_label(&state, false), "Simulate Apply");
+        assert_eq!(primary_apply_label(&state, true), "Simulate (Demo)");
         assert!(matches!(
             primary_apply_action(&state),
             UiAction::OpenApplyModal
         ));
+
+        // Live Mode uses Review & Apply / Apply Changes / Apply
+        state.connection = ConnectionMode::Live;
+        assert_eq!(primary_apply_label(&state, false), "Review & Apply");
+        assert_eq!(primary_apply_label(&state, true), "Apply");
 
         // Stage a keymap edit so direct apply has real diff work
         let m1 = KeySlot::new(17).unwrap();
@@ -933,6 +960,39 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn demo_status_pill_goes_amber_on_unready_diagnostics_or_fallback_error() {
+        use c989m_core::CheckStatus;
+
+        let ready = HostDiagnostics {
+            usb_present: CheckStatus::Ok,
+            hidraw_access: CheckStatus::Ok,
+            hid_bpf_patch: CheckStatus::Ok,
+            hidraw_path: Some("/dev/hidraw0".to_owned()),
+            checks: Vec::new(),
+        };
+        let bpf_warn = HostDiagnostics {
+            hid_bpf_patch: CheckStatus::Warning,
+            ..ready.clone()
+        };
+
+        // Clean explicit Demo Mode with ready diagnostics -> cyan Demo Mode
+        assert_eq!(
+            hardware_status_pill(ConnectionMode::Demo, Some(&ready), false, false),
+            ("Demo Mode", BadgeTone::Cyan)
+        );
+        // Demo Mode with non-ready diagnostics -> amber Demo · Attention
+        assert_eq!(
+            hardware_status_pill(ConnectionMode::Demo, Some(&bpf_warn), false, false),
+            ("Demo · Attention", BadgeTone::Warn)
+        );
+        // Demo Mode after a live-connect fallback error -> amber Demo · Attention even if diagnostics ready
+        assert_eq!(
+            hardware_status_pill(ConnectionMode::Demo, Some(&ready), true, false),
+            ("Demo · Attention", BadgeTone::Warn)
+        );
     }
 
     #[test]

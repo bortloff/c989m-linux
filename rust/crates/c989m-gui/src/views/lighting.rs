@@ -6,7 +6,9 @@ use egui::{Align, CornerRadius, Layout, RichText, ScrollArea, Stroke, vec2};
 
 use crate::state::{AppState, UiAction};
 use crate::theme;
-use crate::widgets::chrome::{PillStyle, pill_button, section_card, step_bar, surface_card};
+use crate::widgets::chrome::{
+    PillStyle, pill_button, section_card, step_bar, step_bar_enabled, surface_card,
+};
 use crate::widgets::color_picker::show_color_picker;
 use crate::widgets::keyboard_canvas::{CanvasMode, show_keyboard_canvas};
 
@@ -21,7 +23,7 @@ pub fn show(ui: &mut egui::Ui, state: &AppState) -> Vec<UiAction> {
         .id_salt("lighting_studio_deck_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            let avail = ui.available_width();
+            let avail = (ui.available_width() - 8.0).max(320.0);
             if avail >= 760.0 {
                 let gap = 10.0;
                 let col1_w = ((avail - gap * 2.0) * 0.34).floor();
@@ -133,10 +135,13 @@ fn show_color_picker_card(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec
     };
 
     section_card(ui, "Color Picker", Some(subtitle), |ui| {
-        let output = show_color_picker(ui, active_color, true, rec.rainbow);
+        let show_rainbow = rec.mode != LightMode::UserDefine;
+        let output = show_color_picker(ui, active_color, show_rainbow, rec.rainbow);
         if let Some(rgb) = output.color_changed {
             actions.push(UiAction::SetBrushColor(rgb));
-            actions.push(UiAction::SetLightingColor(rgb));
+            if rec.mode != LightMode::UserDefine {
+                actions.push(UiAction::SetLightingColor(rgb));
+            }
         }
         if let Some(rainbow) = output.rainbow_changed {
             actions.push(UiAction::SetLightingRainbow(rainbow));
@@ -162,15 +167,24 @@ fn show_controls_and_zones_card(ui: &mut egui::Ui, state: &AppState, actions: &m
 
         ui.add_space(6.0);
 
-        if let Some(spd) = step_bar(
+        let speed_enabled = !matches!(rec.mode, LightMode::Static | LightMode::UserDefine);
+        if let Some(spd) = step_bar_enabled(
             ui,
             "Animation Speed",
             rec.speed.get(),
             Speed::MIN,
             Speed::MAX,
-            theme::ACCENT_MAGENTA,
+            theme::ACCENT_CYAN,
+            speed_enabled,
         ) {
             actions.push(UiAction::SetLightingSpeed(Speed::clamped(spd)));
+        }
+        if !speed_enabled {
+            ui.label(
+                RichText::new("Speed is not used in Static or User Define modes.")
+                    .font(theme::font_regular(10.5))
+                    .color(theme::TEXT_MUTED),
+            );
         }
 
         ui.add_space(6.0);
@@ -193,9 +207,11 @@ fn show_controls_and_zones_card(ui: &mut egui::Ui, state: &AppState, actions: &m
 
         if user_mode {
             ui.label(
-                RichText::new("Click/drag keys to paint; right-click to erase.")
-                    .font(theme::font_regular(11.0))
-                    .color(theme::TEXT_SECONDARY),
+                RichText::new(
+                    "Click/drag to paint · Right-click to erase · Alt/Mid-click to sample.",
+                )
+                .font(theme::font_regular(11.0))
+                .color(theme::TEXT_SECONDARY),
             );
         } else {
             surface_card(ui, |ui| {

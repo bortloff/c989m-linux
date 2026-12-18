@@ -415,7 +415,28 @@ impl ProfileLibrary {
         Ok(entries)
     }
 
-    /// Atomically save a profile under `name` in the requested format.
+    fn ensure_within_root(&self, path: &Path) -> Result<(PathBuf, PathBuf), ProfileError> {
+        let canonical_root = fs::canonicalize(&self.root)?;
+        let canonical_path = fs::canonicalize(path)?;
+        if !canonical_path.starts_with(&canonical_root) || canonical_path == canonical_root {
+            return Err(ProfileError::Schema(format!(
+                "Profile path '{}' escapes library root '{}'",
+                path.display(),
+                self.root.display()
+            )));
+        }
+        if !canonical_path.is_file() {
+            return Err(ProfileError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("Profile file not found: {}", path.display()),
+            )));
+        }
+        Ok((canonical_root, canonical_path))
+    }
+
+    /// Atomically save a new profile under `name` in the requested format.
+    ///
+    /// Fails if a profile already exists at the sanitized target filename.
     pub fn save(
         &self,
         name: &str,
@@ -424,18 +445,68 @@ impl ProfileLibrary {
     ) -> Result<PathBuf, ProfileError> {
         let stem = sanitize_profile_stem(name)?;
         let path = self.root.join(format!("{stem}.{}", fmt.extension()));
+        if path.exists() {
+            return Err(ProfileError::Schema(format!(
+                "Profile already exists at {}",
+                path.display()
+            )));
+        }
         save_profile(&path, profile, Some(fmt))?;
         Ok(path)
     }
 
+    /// Atomically overwrite an existing saved profile file inside the library.
+    ///
+    /// Rejects paths outside the library root and preserves the target file's format (`.toml`/`.json`).
+    pub fn save_overwrite(&self, path: &Path, profile: &Profile) -> Result<PathBuf, ProfileError> {
+        let (_, canonical_path) = self.ensure_within_root(path)?;
+        let fmt = ProfileFormat::from_path(&canonical_path)
+            .ok_or_else(|| ProfileError::UnsupportedFormat(path.display().to_string()))?;
+        save_profile(&canonical_path, profile, Some(fmt))?;
+        Ok(canonical_path)
+    }
+
+    /// Atomically save a profile into the library, auto-suffixing (`-2`, `-3`, …) if the filename collides.
+    pub fn save_unique(
+        &self,
+        name: &str,
+        profile: &Profile,
+        fmt: ProfileFormat,
+    ) -> Result<PathBuf, ProfileError> {
+        let stem = sanitize_profile_stem(name).unwrap_or_else(|_| "imported-profile".to_owned());
+        let ext = fmt.extension();
+        let first = self.root.join(format!("{stem}.{ext}"));
+        if !first.exists() {
+            save_profile(&first, profile, Some(fmt))?;
+            return Ok(first);
+        }
+        for idx in 2..=9999u32 {
+            let candidate = self.root.join(format!("{stem}-{idx}.{ext}"));
+            if !candidate.exists() {
+                save_profile(&candidate, profile, Some(fmt))?;
+                return Ok(candidate);
+            }
+        }
+        Err(ProfileError::Schema(format!(
+            "Unable to find an unused filename for '{stem}.{ext}'"
+        )))
+    }
+
+    /// Returns `true` if `path` resolves to an existing file inside this library's root directory.
+    pub fn contains_path(&self, path: &Path) -> bool {
+        self.ensure_within_root(path).is_ok()
+    }
+
     /// Load a profile from a path within the library.
     pub fn load(&self, path: &Path) -> Result<Profile, ProfileError> {
-        load_profile(path, None)
+        let (_, canonical_path) = self.ensure_within_root(path)?;
+        load_profile(&canonical_path, None)
     }
 
     /// Duplicate an existing profile to a new name.
     pub fn duplicate(&self, source: &Path, new_name: &str) -> Result<PathBuf, ProfileError> {
-        let fmt = ProfileFormat::from_path(source)
+        let (_, canonical_source) = self.ensure_within_root(source)?;
+        let fmt = ProfileFormat::from_path(&canonical_source)
             .ok_or_else(|| ProfileError::UnsupportedFormat(source.display().to_string()))?;
         let trimmed = new_name.trim();
         let stem = sanitize_profile_stem(trimmed)?;
@@ -447,7 +518,7 @@ impl ProfileLibrary {
             )));
         }
 
-        let mut profile = load_profile(source, Some(fmt))?;
+        let mut profile = load_profile(&canonical_source, Some(fmt))?;
         let meta = profile.meta.get_or_insert_with(ProfileMeta::default);
         meta.name = Some(trimmed.to_owned());
 
@@ -457,38 +528,39 @@ impl ProfileLibrary {
 
     /// Rename an existing profile file and update its `[meta].name`.
     pub fn rename(&self, source: &Path, new_name: &str) -> Result<PathBuf, ProfileError> {
-        let fmt = ProfileFormat::from_path(source)
+        let (canonical_root, canonical_source) = self.ensure_within_root(source)?;
+        let fmt = ProfileFormat::from_path(&canonical_source)
             .ok_or_else(|| ProfileError::UnsupportedFormat(source.display().to_string()))?;
         let trimmed = new_name.trim();
         let stem = sanitize_profile_stem(trimmed)?;
-        let target = self.root.join(format!("{stem}.{}", fmt.extension()));
-        if target != source && target.exists() {
+        let filename = format!("{stem}.{}", fmt.extension());
+        let target = self.root.join(&filename);
+        let canonical_target_expected = canonical_root.join(&filename);
+        let target_canonical_existing = fs::canonicalize(&target).ok();
+        let is_same_file = canonical_target_expected == canonical_source
+            || target_canonical_existing.as_deref() == Some(canonical_source.as_path());
+        if !is_same_file && target.exists() {
             return Err(ProfileError::Schema(format!(
                 "Target profile already exists at {}",
                 target.display()
             )));
         }
 
-        let mut profile = load_profile(source, Some(fmt))?;
+        let mut profile = load_profile(&canonical_source, Some(fmt))?;
         let meta = profile.meta.get_or_insert_with(ProfileMeta::default);
         meta.name = Some(trimmed.to_owned());
 
         save_profile(&target, &profile, Some(fmt))?;
-        if target != source {
-            fs::remove_file(source)?;
+        if !is_same_file {
+            fs::remove_file(&canonical_source)?;
         }
         Ok(target)
     }
 
     /// Delete a saved profile file.
     pub fn delete(&self, path: &Path) -> Result<(), ProfileError> {
-        if !path.is_file() {
-            return Err(ProfileError::Io(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("Profile file not found: {}", path.display()),
-            )));
-        }
-        fs::remove_file(path)?;
+        let (_, canonical_path) = self.ensure_within_root(path)?;
+        fs::remove_file(&canonical_path)?;
         Ok(())
     }
 }
@@ -536,6 +608,7 @@ enum RawValue {
     Bool(bool),
     Int(i64),
     Float,
+    Datetime,
     Str(String),
     Array,
     Table(BTreeMap<String, Self>),
@@ -548,6 +621,7 @@ impl RawValue {
             Self::Bool(_) => "bool",
             Self::Int(_) => "int",
             Self::Float => "float",
+            Self::Datetime => "datetime",
             Self::Str(_) => "str",
             Self::Array => "list",
             Self::Table(_) => "table",
@@ -560,7 +634,7 @@ impl RawValue {
             toml::Value::Integer(i) => Self::Int(i),
             toml::Value::Float(_) => Self::Float,
             toml::Value::Boolean(b) => Self::Bool(b),
-            toml::Value::Datetime(dt) => Self::Str(dt.to_string()),
+            toml::Value::Datetime(_) => Self::Datetime,
             toml::Value::Array(_) => Self::Array,
             toml::Value::Table(map) => Self::Table(
                 map.into_iter()
@@ -736,9 +810,11 @@ fn parse_int_auto_radix(s: &str) -> Result<i64, ProfileError> {
     if trimmed.is_empty() {
         return Err(ProfileError::Schema("empty integer string".to_owned()));
     }
-    let (neg, rest) = trimmed
-        .strip_prefix('-')
-        .map_or((false, trimmed), |r| (true, r));
+    let (neg, rest) = match trimmed.as_bytes().first() {
+        Some(b'-') => (true, &trimmed[1..]),
+        Some(b'+') => (false, &trimmed[1..]),
+        _ => (false, trimmed),
+    };
     let (radix, digits) = if rest.starts_with("0x") || rest.starts_with("0X") {
         (16, &rest[2..])
     } else if rest.starts_with("0o") || rest.starts_with("0O") {
@@ -748,6 +824,9 @@ fn parse_int_auto_radix(s: &str) -> Result<i64, ProfileError> {
     } else {
         (10, rest)
     };
+    if digits.is_empty() || !digits.chars().all(|c| c.is_digit(radix)) {
+        return Err(ProfileError::Schema(format!("invalid integer '{s}'")));
+    }
     let mag = i64::from_str_radix(digits, radix)
         .map_err(|_| ProfileError::Schema(format!("invalid integer '{s}'")))?;
     Ok(if neg { -mag } else { mag })
@@ -2747,5 +2826,129 @@ color = "#aa00ff"
             let plan = plan_profile(&mut dev, &reparsed).unwrap();
             assert!(!plan.has_changes(), "unexpected diff for {fmt:?}: {plan:?}");
         }
+    }
+
+    #[test]
+    fn profile_library_enforces_root_containment_save_collision_and_canonical_rename() {
+        let dir = temp_dir("lib-containment");
+        let outside_dir = temp_dir("lib-outside");
+        let lib = ProfileLibrary::new(dir.clone());
+
+        let prof = parse_profile_str(
+            r##"[meta]
+name = "Work"
+[wheel.1]
+func = "volume"
+color = "#22d3ee"
+"##,
+            ProfileFormat::Toml,
+        )
+        .unwrap();
+
+        let saved = lib.save("Work", &prof, ProfileFormat::Toml).unwrap();
+        assert!(saved.is_file());
+
+        // Stem collision ("Work" vs "Work!") must error rather than silently clobbering
+        assert!(lib.save("Work!", &prof, ProfileFormat::Toml).is_err());
+
+        // Canonical rename via non-canonical path ("./Work.toml") to same stem succeeds without deleting
+        let non_canonical_src = dir.join(".").join("Work.toml");
+        let renamed_same = lib.rename(&non_canonical_src, "Work!").unwrap();
+        assert!(renamed_same.is_file());
+        let loaded = lib.load(&renamed_same).unwrap();
+        assert_eq!(
+            loaded.meta.as_ref().and_then(|m| m.name.as_deref()),
+            Some("Work!")
+        );
+
+        // Outside file cannot be loaded, overwritten, duplicated, renamed, or deleted via ProfileLibrary
+        let outside_file = outside_dir.join("victim.toml");
+        save_profile(&outside_file, &prof, Some(ProfileFormat::Toml)).unwrap();
+
+        assert!(!lib.contains_path(&outside_file));
+        assert!(lib.contains_path(&renamed_same));
+        assert!(lib.load(&outside_file).is_err());
+        assert!(lib.save_overwrite(&outside_file, &prof).is_err());
+        assert!(lib.duplicate(&outside_file, "stolen").is_err());
+        assert!(lib.rename(&outside_file, "moved").is_err());
+        assert!(lib.delete(&outside_file).is_err());
+        assert!(outside_file.is_file(), "outside file must not be deleted");
+
+        // save_overwrite updates an existing library file in place; save_unique auto-suffixes collisions
+        let updated_prof = parse_profile_str(
+            r##"[meta]
+name = "Work!"
+description = "Updated description"
+[wheel.1]
+func = "brightness"
+color = "#e040fb"
+"##,
+            ProfileFormat::Toml,
+        )
+        .unwrap();
+        let overwritten = lib.save_overwrite(&renamed_same, &updated_prof).unwrap();
+        assert_eq!(overwritten, fs::canonicalize(&renamed_same).unwrap());
+        let reloaded = lib.load(&overwritten).unwrap();
+        assert_eq!(
+            reloaded
+                .meta
+                .as_ref()
+                .and_then(|m| m.description.as_deref()),
+            Some("Updated description")
+        );
+
+        let copy1 = lib
+            .save_unique("Work", &updated_prof, ProfileFormat::Toml)
+            .unwrap();
+        assert_eq!(
+            copy1.file_name().and_then(|n| n.to_str()),
+            Some("Work-2.toml")
+        );
+        let copy2 = lib
+            .save_unique("Work", &updated_prof, ProfileFormat::Toml)
+            .unwrap();
+        assert_eq!(
+            copy2.file_name().and_then(|n| n.to_str()),
+            Some("Work-3.toml")
+        );
+
+        // Symlink inside root pointing outside root must also be rejected
+        #[cfg(unix)]
+        {
+            let escape_link = dir.join("escape.toml");
+            std::os::unix::fs::symlink(&outside_file, &escape_link).unwrap();
+            assert!(lib.load(&escape_link).is_err());
+            assert!(lib.duplicate(&escape_link, "copied").is_err());
+            assert!(lib.rename(&escape_link, "renamed").is_err());
+            assert!(lib.delete(&escape_link).is_err());
+            assert!(outside_file.is_file());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside_dir);
+    }
+
+    #[test]
+    fn toml_datetime_and_double_sign_integers_are_rejected() {
+        // TOML unquoted date must fail with typed schema error (not coerced to Str)
+        let err =
+            parse_profile_str("[meta]\nname = 2026-12-18\n", ProfileFormat::Toml).unwrap_err();
+        assert!(
+            err.to_string().contains("datetime"),
+            "expected datetime type error, got: {err}"
+        );
+
+        // Double-sign and malformed prefixed integers rejected
+        for bad in [
+            "--3", "-+1", "+-1", "++2", "0x+5", "0x-5", "0b+1", "0o-7", "0x", "1_0",
+        ] {
+            assert!(
+                parse_int_auto_radix(bad).is_err(),
+                "expected '{bad}' to be rejected by parse_int_auto_radix"
+            );
+        }
+        assert_eq!(parse_int_auto_radix("0x3d").unwrap(), 0x3d);
+        assert_eq!(parse_int_auto_radix("-0x10").unwrap(), -16);
+        assert_eq!(parse_int_auto_radix("+5").unwrap(), 5);
     }
 }

@@ -515,19 +515,36 @@ pub struct HidLockGuard {
 }
 
 impl HidLockGuard {
-    /// Resolve the shared advisory lockfile path (`${C989M_LOCK_FILE:-${XDG_RUNTIME_DIR:-/tmp}/c989mctl.lock}`).
+    /// Resolve the shared advisory lockfile path (`$C989M_LOCK_FILE`, `$XDG_RUNTIME_DIR/c989mctl.lock`, or per-UID `/tmp/c989mctl-<uid>.lock`).
     pub fn default_lock_path() -> PathBuf {
         platform::default_lock_path()
     }
 
     /// Acquire an exclusive advisory lock on `path`, polling with `File::try_lock` until `timeout`.
     pub fn acquire(path: &Path, timeout: Duration) -> Result<Self, ProtocolError> {
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(path)?;
+        if let Ok(meta) = std::fs::symlink_metadata(path)
+            && meta.file_type().is_symlink()
+        {
+            return Err(ProtocolError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("Refusing to open symlink lock file: {}", path.display()),
+            )));
+        }
+
+        let mut opts = OpenOptions::new();
+        opts.create(true).read(true).write(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(ProtocolError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("Lock path is not a regular file: {}", path.display()),
+            )));
+        }
 
         let deadline = Instant::now() + timeout;
         loop {
@@ -699,7 +716,11 @@ impl<T: DeviceTransport> SonixDevice<T> {
         ]))?;
 
         let first = self.transport.get_feature()?;
-        if first[0] == 0x04 && first[1] == spec.read_op && first[3] == 0xFF {
+        if first[0] == 0x04
+            && first[1] == spec.read_op
+            && first[3] == 0xFF
+            && first[4..PACKET_SIZE].iter().all(|&b| b == 0)
+        {
             return Err(ProtocolError::ReadNack {
                 table,
                 reply: reply_prefix(&first),
@@ -937,9 +958,10 @@ impl DeviceTransport for HidapiTransport {
             .map_err(|err| map_hid_io_error(&err))?;
         std::thread::sleep(Duration::from_millis(PACKET_PACING_MS));
 
-        if read_len < PACKET_SIZE {
+        if read_len < PACKET_SIZE + 1 {
             return Err(ProtocolError::Hid(format!(
-                "Short HID feature report: expected at least {PACKET_SIZE} bytes, got {read_len}"
+                "Short HID feature report: expected at least {} bytes, got {read_len}",
+                PACKET_SIZE + 1
             )));
         }
 
@@ -988,52 +1010,101 @@ fn map_hid_io_error(err: &hidapi::HidError) -> ProtocolError {
 
 #[cfg(target_os = "linux")]
 mod platform {
+    use std::os::unix::fs::MetadataExt;
     use std::path::{Path, PathBuf};
 
     use super::CONFIG_INTERFACE;
 
-    pub fn default_lock_path() -> PathBuf {
-        if let Ok(explicit) = std::env::var("C989M_LOCK_FILE")
-            && !explicit.is_empty()
-        {
-            return PathBuf::from(explicit);
+    const IF00_RDESC_LEN: usize = 79;
+    const RDESC_STOCK: [u8; 3] = [0x2A, 0x65, 0x00];
+    const RDESC_PATCHED: [u8; 3] = [0x2A, 0xFF, 0x00];
+
+    pub fn resolve_lock_path(
+        explicit: Option<&str>,
+        xdg_runtime_dir: Option<&str>,
+        uid: Option<u32>,
+    ) -> PathBuf {
+        if let Some(path) = explicit.filter(|v| !v.is_empty()) {
+            return PathBuf::from(path);
         }
-        let dir = std::env::var("XDG_RUNTIME_DIR")
-            .ok()
-            .filter(|v| !v.is_empty())
-            .map_or_else(|| PathBuf::from("/tmp"), PathBuf::from);
-        dir.join("c989mctl.lock")
+        if let Some(xdg) = xdg_runtime_dir.filter(|v| !v.is_empty()) {
+            return PathBuf::from(xdg).join("c989mctl.lock");
+        }
+        if let Some(u) = uid {
+            return PathBuf::from(format!("/tmp/c989mctl-{u}.lock"));
+        }
+        PathBuf::from("/tmp/c989mctl.lock")
+    }
+
+    pub fn current_euid() -> Option<u32> {
+        std::fs::metadata("/proc/self").ok().map(|meta| meta.uid())
+    }
+
+    pub fn default_lock_path() -> PathBuf {
+        let explicit = std::env::var("C989M_LOCK_FILE").ok();
+        let xdg = std::env::var("XDG_RUNTIME_DIR").ok();
+        resolve_lock_path(explicit.as_deref(), xdg.as_deref(), current_euid())
+    }
+
+    pub fn is_valid_if00_report_descriptor(bytes: &[u8]) -> bool {
+        bytes.len() == IF00_RDESC_LEN
+            && matches!(&bytes[59..62], s if s == RDESC_STOCK || s == RDESC_PATCHED)
+    }
+
+    pub fn sysfs_rdesc_matches_c989m(device_path: &Path, sysfs_root: &Path) -> bool {
+        let Some(hidraw_name) = device_path.file_name().and_then(|s| s.to_str()) else {
+            return true;
+        };
+        if !hidraw_name.starts_with("hidraw") {
+            return true;
+        }
+        let rdesc_path = sysfs_root
+            .join("class")
+            .join("hidraw")
+            .join(hidraw_name)
+            .join("device")
+            .join("report_descriptor");
+        std::fs::read(rdesc_path).map_or(true, |bytes| is_valid_if00_report_descriptor(&bytes))
     }
 
     pub fn is_config_interface(info: &hidapi::DeviceInfo) -> bool {
         let iface = info.interface_number();
-        if iface == CONFIG_INTERFACE {
-            return true;
+        let iface_ok = if iface == CONFIG_INTERFACE {
+            true
+        } else if iface >= 0 {
+            false
+        } else {
+            // Fallback if hidapi did not populate interface_number: inspect sysfs for /dev/hidrawN.
+            let Ok(path_str) = info.path().to_str() else {
+                return false;
+            };
+            let Some(hidraw_name) = Path::new(path_str).file_name().and_then(|s| s.to_str()) else {
+                return false;
+            };
+            if !hidraw_name.starts_with("hidraw") {
+                return false;
+            }
+            let dev_link = PathBuf::from("/sys/class/hidraw")
+                .join(hidraw_name)
+                .join("device");
+            let Ok(real_dev) = std::fs::canonicalize(dev_link) else {
+                return false;
+            };
+            let Some(usb_iface_dir) = real_dev.parent() else {
+                return false;
+            };
+            std::fs::read_to_string(usb_iface_dir.join("bInterfaceNumber"))
+                .is_ok_and(|raw| raw.trim() == "00")
+        };
+
+        if !iface_ok {
+            return false;
         }
-        if iface >= 0 {
-            return false;
+
+        if let Ok(path_str) = info.path().to_str() {
+            return sysfs_rdesc_matches_c989m(Path::new(path_str), Path::new("/sys"));
         }
-        // Fallback if hidapi did not populate interface_number: inspect sysfs for /dev/hidrawN.
-        let Ok(path_str) = info.path().to_str() else {
-            return false;
-        };
-        let Some(hidraw_name) = Path::new(path_str).file_name().and_then(|s| s.to_str()) else {
-            return false;
-        };
-        if !hidraw_name.starts_with("hidraw") {
-            return false;
-        }
-        let dev_link = PathBuf::from("/sys/class/hidraw")
-            .join(hidraw_name)
-            .join("device");
-        let Ok(real_dev) = std::fs::canonicalize(dev_link) else {
-            return false;
-        };
-        let Some(usb_iface_dir) = real_dev.parent() else {
-            return false;
-        };
-        std::fs::read_to_string(usb_iface_dir.join("bInterfaceNumber"))
-            .is_ok_and(|raw| raw.trim() == "00")
+        true
     }
 }
 
@@ -1836,5 +1907,94 @@ mod tests {
         drop(guard2);
 
         let _ = std::fs::remove_file(&lock_path);
+    }
+
+    #[test]
+    fn read_nack_requires_trailing_zero_padding() {
+        let mut tables = DeviceTables::demo_baseline();
+        // Craft a valid Top table whose first 4 bytes mimic `04 10 00 ff` while bytes 4..64 are non-zero.
+        tables.top_mut()[0..4].copy_from_slice(&[0x04, 0x10, 0x00, 0xFF]);
+        tables.top_mut()[4..8].copy_from_slice(&[0x01, 0x02, 0x03, 0x04]);
+
+        let mut dev = SonixDevice::new(MockHidTransport::new(tables.clone()));
+        let read_back = dev.read_table(TableId::Top).unwrap();
+        assert_eq!(read_back.as_slice(), tables.top());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_lock_path_permissions_symlink_guard_and_rdesc_verification() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Lock path resolution rules
+        assert_eq!(
+            platform::resolve_lock_path(Some("/custom/lock"), Some("/run/user/1000"), Some(1000)),
+            PathBuf::from("/custom/lock")
+        );
+        assert_eq!(
+            platform::resolve_lock_path(None, Some("/run/user/1000"), Some(1000)),
+            PathBuf::from("/run/user/1000/c989mctl.lock")
+        );
+        assert_eq!(
+            platform::resolve_lock_path(None, Some(""), Some(1000)),
+            PathBuf::from("/tmp/c989mctl-1000.lock")
+        );
+        assert_eq!(
+            platform::resolve_lock_path(None, None, Some(42)),
+            PathBuf::from("/tmp/c989mctl-42.lock")
+        );
+        assert!(platform::current_euid().is_some());
+
+        // Lock file created with 0o600 and refuses symlinks
+        let dir = std::env::temp_dir().join(format!("c989m-core-lock-sec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let real_lock = dir.join("c989mctl.lock");
+        let guard = HidLockGuard::acquire(&real_lock, Duration::from_millis(100)).unwrap();
+        let mode = std::fs::metadata(&real_lock).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        drop(guard);
+
+        let sym_lock = dir.join("sym.lock");
+        std::os::unix::fs::symlink(&real_lock, &sym_lock).unwrap();
+        let err = HidLockGuard::acquire(&sym_lock, Duration::from_millis(100)).unwrap_err();
+        assert!(
+            matches!(err, ProtocolError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::InvalidInput)
+        );
+
+        // Report descriptor check rejects unrelated 0c45:8006 OEM boards
+        let mut stock_rdesc = vec![0u8; 79];
+        stock_rdesc[59..62].copy_from_slice(&[0x2A, 0x65, 0x00]);
+        assert!(platform::is_valid_if00_report_descriptor(&stock_rdesc));
+
+        let mut patched_rdesc = vec![0u8; 79];
+        patched_rdesc[59..62].copy_from_slice(&[0x2A, 0xFF, 0x00]);
+        assert!(platform::is_valid_if00_report_descriptor(&patched_rdesc));
+
+        let mut foreign_rdesc = vec![0u8; 79];
+        foreign_rdesc[59..62].copy_from_slice(&[0x2A, 0x73, 0x00]);
+        assert!(!platform::is_valid_if00_report_descriptor(&foreign_rdesc));
+        assert!(!platform::is_valid_if00_report_descriptor(&vec![0u8; 268]));
+
+        // Sysfs verification via mock root
+        let mock_sys = dir.join("sys");
+        let hr5_dev = mock_sys.join("class/hidraw/hidraw5/device");
+        let hr6_dev = mock_sys.join("class/hidraw/hidraw6/device");
+        std::fs::create_dir_all(&hr5_dev).unwrap();
+        std::fs::create_dir_all(&hr6_dev).unwrap();
+        std::fs::write(hr5_dev.join("report_descriptor"), &patched_rdesc).unwrap();
+        std::fs::write(hr6_dev.join("report_descriptor"), &foreign_rdesc).unwrap();
+
+        assert!(platform::sysfs_rdesc_matches_c989m(
+            Path::new("/dev/hidraw5"),
+            &mock_sys
+        ));
+        assert!(!platform::sysfs_rdesc_matches_c989m(
+            Path::new("/dev/hidraw6"),
+            &mock_sys
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
