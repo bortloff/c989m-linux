@@ -138,6 +138,49 @@ bindings = { CAPSLOCK = "esc", M1 = "f13" }
         self.assertEqual(rc, 0)
         self.assertEqual(len(dev.writes), 0)
 
+    def test_probe_subcommand_offline_and_mock_lifecycle(self) -> None:
+        # Offline report & plan require no device
+        rc, rep = self._run(["probe", "report"], dev=None)
+        self.assertEqual(rc, 0)
+        self.assertIn("uncertain", rep)
+
+        rc, plan = self._run(["probe", "plan", "--group", "uncertain"], dev=None)
+        self.assertEqual(rc, 0)
+        self.assertIn("NUMLOCK", plan)
+        self.assertIn("RED", plan)
+
+        # Live-style batch light with --no-restore followed by probe restore
+        dev = MemoryDevice.from_backup_dir(BACKUPS_DIR)
+        orig_lighting = bytes(dev.read_table(TABLES["lighting"].read_op))
+        with tempfile.TemporaryDirectory() as tmp:
+            bak = pathlib.Path(tmp) / "probe-0x12.bin"
+            rc, out = self._run(
+                [
+                    "probe",
+                    "light",
+                    "--group",
+                    "uncertain",
+                    "--no-restore",
+                    "--backup-file",
+                    str(bak),
+                ],
+                dev=dev,
+            )
+            self.assertEqual(rc, 0)
+            self.assertIn("RED", out)
+            self.assertTrue(bak.is_file())
+            self.assertEqual(len(dev.writes), 1)
+            self.assertEqual(dev.writes[0][0], TABLES["lighting"].write_op)
+            # Lighting table now in User mode (0x80)
+            self.assertEqual(dev.read_table(TABLES["lighting"].read_op)[1088], 0x80)
+
+            # Restore brings exact original bytes back
+            rc, rest_out = self._run(
+                ["probe", "restore", "--backup-file", str(bak)], dev=dev
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(bytes(dev.read_table(TABLES["lighting"].read_op)), orig_lighting)
+
 
 if __name__ == "__main__":
     unittest.main()

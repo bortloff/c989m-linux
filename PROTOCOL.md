@@ -74,9 +74,11 @@ Linux `hidraw` `HIDIOCSFEATURE`/`HIDIOCGFEATURE` requires a leading `0x00` Repor
 - Supported subcommands (non-root via `udev/70-c989m.rules`):
   - `status`, `rgb`, `perkey` (now accepts key names as well as slot numbers), `wheel`, `remap` (accepts full keymap names/aliases), `backup`.
   - `restore [DIR_OR_FILE]` (`c989m/restore.py`): strict pre-flight size, `aa 55` tail, lighting mode/padding/per-key prefix, and wheel bounds validation before any device I/O; skips unchanged tables by default, supports `--dry-run`, `--validate-only`, `--table`, `--force-all`, and read-back verification.
-  - `keys` (`c989m/keymap.py`): offline physical matrix inspector (`--grid`, `--lookup`, `--kind`, `--status`) covering 113 mapped physical keys across the 18-column row stride (rows `0..6`, slots `0..125`), clearly tagged `verified` (13 keymap slots, 4 LED slots) vs `inferred` from `backups/fn_0x26.bin` + C989M layout.
+  - `keys` (`c989m/keymap.py`): offline physical matrix inspector (`--grid`, `--lookup`, `--kind`, `--status`) covering 114 mapped physical keys across the 18-column row stride (rows `0..6`, slots `0..125`), clearly tagged `verified` (13 keymap slots, 22 LED slots including 18 live-probed bottom-row/Fn/nav/spacebar/numpad keys) vs `inferred` from `backups/fn_0x26.bin` + C989M layout.
   - `profile {validate,diff,apply,export}` (`c989m/profile.py`, example in `examples/profile.toml`): declarative TOML & JSON profiles with diff-only flashing (skips unchanged tables to avoid SPI flash wear) and idempotent TOML/JSON export.
+  - `probe {report,plan,light,restore}` (`c989m/probe.py`): flash-frugal 6-color batch LED verification helper that saves original `0x12` lighting to `~/.cache/c989m/probe-restore-0x12.bin` before lighting inferred slots and cleanly restores afterward.
+- **Hyprland Lua Integration (`hypr/`):** drop-in `hypr/c989m.lua` + `flock`-serialized `hypr/c989m-hook.sh` tailored for Hyprland 0.57.2+ Lua (`hyprland-de` `custom.d/regular/*.lua` + `HLDE.apps`/`matugen.lua`), with `F13`–`F20` binds and a `c989m` submap.
+- **Packaging (`pyproject.toml`, `packaging/PKGBUILD`, `packaging/install-user.sh`):** PEP 621 stdlib-only package, Arch/CachyOS `PKGBUILD`, and non-root `~/.local/bin/c989mctl` user installer.
 - Full baseline dumps saved in `./backups/*.bin`.
-- Remaining next steps:
-  1. Hardware-verify any `inferred` slots in `c989m/keymap.py` (especially `CALC=109`, `FN=92`/`LWIN=93`, and upper-row numpad/nav slots) and promote them to `verified`.
-  2. Hyprland submap / `F13`–`F20` integration and optional packaging (`PKGBUILD` or `pyproject.toml` + symlink into `~/.local/bin`).
+- Optional follow-up:
+  1. Run `c989mctl probe light --group uncertain` whenever you want to verify the remaining right-side/numpad inferred slots (`NUMLOCK`, `KP_ASTERISK`, `KP_7`, `LEFT`, `DOWN`, `KP_MINUS`).

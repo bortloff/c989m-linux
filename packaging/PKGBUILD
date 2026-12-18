@@ -1,0 +1,89 @@
+# Maintainer: Cloud Nine C989M Linux Contributors
+#
+# Local checkout build (from the repository root):
+#   cd packaging && makepkg -si
+#
+# Or build from any directory by pointing to the checkout:
+#   C989M_SRC_DIR=/path/to/c989m-linux makepkg -si
+
+pkgname=c989m-linux
+pkgver=0.2.0
+pkgrel=1
+pkgdesc="Linux control CLI, protocol library, and declarative profile manager for the Cloud Nine C989M (ErgoFS) keyboard"
+arch=('any')
+license=('GPL-2.0-only')
+depends=('python>=3.11')
+makedepends=(
+    'python-build'
+    'python-installer'
+    'python-setuptools'
+    'python-wheel'
+)
+optdepends=(
+    'udev-hid-bpf: attach HID-BPF descriptor patch for F13-F24'
+    'hyprland: Hyprland Lua integration'
+)
+source=()
+sha256sums=()
+
+prepare() {
+    local _repo_root="${C989M_SRC_DIR:-$(cd "${startdir}/.." && pwd)}"
+    if [[ ! -f "${_repo_root}/pyproject.toml" ]]; then
+        error "Cannot locate c989m-linux checkout at '${_repo_root}' (set C989M_SRC_DIR)"
+        return 1
+    fi
+
+    rm -rf "${srcdir}/${pkgname}-${pkgver}"
+    mkdir -p "${srcdir}/${pkgname}-${pkgver}"
+
+    # Stage a clean copy of the local checkout into $srcdir without build/VCS artifacts
+    tar -C "${_repo_root}" \
+        --exclude='.git' \
+        --exclude='__pycache__' \
+        --exclude='*.pyc' \
+        --exclude='dist' \
+        --exclude='build' \
+        --exclude='*.egg-info' \
+        --exclude='packaging/src' \
+        --exclude='packaging/pkg' \
+        --exclude='packaging/*.pkg.tar.*' \
+        -cf - . | tar -C "${srcdir}/${pkgname}-${pkgver}" -xf -
+}
+
+build() {
+    cd "${srcdir}/${pkgname}-${pkgver}"
+    python -m build --wheel --no-isolation
+}
+
+check() {
+    cd "${srcdir}/${pkgname}-${pkgver}"
+    python -m unittest discover -s tests
+}
+
+package() {
+    cd "${srcdir}/${pkgname}-${pkgver}"
+
+    python -m installer --destdir="$pkgdir" dist/*.whl
+
+    install -Dm644 udev/70-c989m.rules \
+        "$pkgdir/usr/lib/udev/rules.d/70-c989m.rules"
+    install -Dm644 bpf/0010-CloudNine__C989M.bpf.c \
+        "$pkgdir/usr/share/c989m-linux/bpf/0010-CloudNine__C989M.bpf.c"
+    install -Dm644 examples/profile.toml \
+        "$pkgdir/usr/share/doc/c989m-linux/examples/profile.toml"
+    install -Dm644 PROTOCOL.md \
+        "$pkgdir/usr/share/doc/c989m-linux/PROTOCOL.md"
+
+    if [[ -f hypr/c989m.lua ]]; then
+        install -Dm644 hypr/c989m.lua \
+            "$pkgdir/usr/share/doc/c989m-linux/hypr/c989m.lua"
+    fi
+    if [[ -f hypr/README.md ]]; then
+        install -Dm644 hypr/README.md \
+            "$pkgdir/usr/share/doc/c989m-linux/hypr/README.md"
+    fi
+    if [[ -f hypr/c989m-hook.sh ]]; then
+        install -Dm755 hypr/c989m-hook.sh \
+            "$pkgdir/usr/share/doc/c989m-linux/hypr/c989m-hook.sh"
+    fi
+}

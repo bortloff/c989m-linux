@@ -27,6 +27,11 @@ from c989m.keymap import (
     resolve_key_slot,
     resolve_led_slot,
 )
+from c989m.probe import (
+    cmd_probe,
+    probe_needs_device,
+    register_subcommand as register_probe_subcommand,
+)
 from c989m.profile import (
     cmd_profile,
     profile_needs_device,
@@ -226,6 +231,7 @@ def build_parser() -> argparse.ArgumentParser:
     register_restore_subcommand(sub)
     register_keys_subcommand(sub)
     register_profile_subcommand(sub)
+    register_probe_subcommand(sub)
     return ap
 
 
@@ -236,6 +242,8 @@ def _needs_device(args: argparse.Namespace) -> bool:
         return False
     if args.cmd == "profile":
         return profile_needs_device(args)
+    if args.cmd == "probe":
+        return probe_needs_device(args)
     return True
 
 
@@ -247,6 +255,8 @@ def dispatch(args: argparse.Namespace, dev: C989MDevice | None) -> int:
         return cmd_restore(dev, args)
     if args.cmd == "profile":
         return cmd_profile(dev, args)
+    if args.cmd == "probe":
+        return cmd_probe(dev, args)
 
     if dev is None:
         raise RuntimeError(f"Device connection is required for '{args.cmd}'")
