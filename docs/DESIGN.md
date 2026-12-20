@@ -8,7 +8,7 @@
 
 ## 1. High-Level Architecture
 
-The Rust workspace lives at `rust/` inside `c989m-linux`, keeping the zero-dependency Python CLI (`c989m/`, `c989mctl`), OS integration assets (`bpf/`, `udev/`), and Hyprland Lua drop-in (`hypr/`) cleanly intact and 100% file- and lock-compatible.
+The Rust workspace lives at `rust/` inside `c989m-linux`, keeping the zero-dependency Python CLI (`c989m/`, `c989mctl`), OS integration assets (`bpf/`, `udev/`), and Hyprland Lua drop-in (`hypr/`) cleanly intact and 100% file- and lock-compatible. **`c989m-gui` (Rust) and `c989mctl` (Python) are 100% standalone, independent native implementations with zero runtime or build dependency on each other:** neither ever shells out to or imports the other; GUI users do not need Python installed, and CLI users do not need a Rust toolchain or GUI binary installed.
 
 ```
 c989m-linux/
@@ -21,7 +21,7 @@ c989m-linux/
     ├── Cargo.toml
     ├── crates/
     │   ├── c989m-core/    # Pure Rust library: SONiX runtime & Mask-ROM ISP protocols, firmware loader,
-    │   │                  #   strict validators, 114/114 LED matrix, profiles, backup, probe, diagnostics
+    │   │                  #   strict validators, 114-key physical matrix, profiles, backup, probe, diagnostics
     │   └── c989m-gui/     # Native egui/eframe desktop binary (`c989m-gui`)
     └── assets/            # Desktop entry + embedded fonts (Fira Sans Regular/SemiBold + DejaVu Sans Mono)
 ```
@@ -45,7 +45,7 @@ flowchart LR
     subgraph Core["c989m-core (Zero-UI Rust Library)"]
         Proto["protocol + validation<br/>(04 18 / 04 op / 04 02 / 04 f0)"]
         Fw["firmware<br/>(PE32/ZIP/HEX/BIN + 04 05 + SN32F248B ISP)"]
-        Model["keymap + codec + layout<br/>(114/114 verified LEDs + split geometry)"]
+        Model["keymap + codec + layout<br/>(114-key 18-col matrix + split geometry)"]
         Prof["profile (TOML/JSON) + diff + backup + probe"]
         Diag["diagnostics<br/>(Linux USB 8006/7040 + udev + HID-BPF)"]
     end
@@ -78,27 +78,28 @@ flowchart LR
 | Module | Responsibility | Key Types / Contracts |
 | :--- | :--- | :--- |
 | `protocol` | Runtime `04 18` wire constants, 16-bit LE byte-sum checksum (`04 02`), read-only `04 05` Device Info (`2` chunks = `128 B` @ `0x9000`), `DeviceTransport` trait, `SonixSession` engine, `HidapiTransport` (`0c45:8006` + `0c45:7040` discovery), `MemoryDevice` | `TableId` (`Top`, `Lighting`, `Settings`, `Wheel`, `Fn`), `TableSpec`, `DeviceTables`, `DeviceMode` (`Runtime`, `BootRomRecovery`), `DeviceInfoReport`, `DeviceTransport`, `HidapiTransport`, `MemoryDevice`, `ProtocolError` |
-| `firmware` | Zero-dependency in-memory firmware container loader (`PE32` `.rsrc` `RT_RCDATA/4011` PKZIP → UTF-16LE `UISettings.ini` + `SN32F240B_32.hex` with `RT_RCDATA/4012 == 0x00`, standalone `I32HEX`, and 64 KiB `.bin`), **`0x00` gap-fill** (`0xE660..0xFFFB`) & 16-bit LE **halfword** checksum (`0x7855` for `v1.82`), `SR-7` structural/authenticity validator, `04 05` + `bcdDevice` version reader, `IspTransport` (hot `0c45:8006` `AA 42 89 5A...` → in-place `bx 0x1FFF0301` + cold-boot `0c45:7040`), `MockIspDevice`, and 10-stage atomic ISP update/recovery pipeline | `FirmwareContainerFormat` (`Pe32Exe`, `IntelHex`, `RawBin`), `FirmwareImage`, `FirmwareInspection`, `FirmwareValidationOpts`, `FirmwareVersion` (`BcdVersion`), `IspTransport`, `MockIspDevice`, `FirmwareUpdateOpts`, `FirmwarePhase`, `FirmwareUpdateReport`, `FirmwareError` |
+| `firmware` | Audited pure-Rust in-memory firmware container loader (`object` `PE32` `.rsrc` `RT_RCDATA/4011` + `zip` DEFLATE → UTF-16LE `UISettings.ini` + `SN32F240B_32.hex` with `RT_RCDATA/4012 == 0x00`, `ihex` standalone `I32HEX`, 64 KiB `.bin`, and `sha2` SHA-256), **`0x00` gap-fill** (`0xE660..0xFFFB`) & 16-bit LE **halfword** checksum (`0x7855` for `v1.82`), `SR-7` structural/authenticity validator, `04 05` + `bcdDevice` version reader, `IspTransport` (hot `0c45:8006` `AA 42 89 5A...` → in-place `bx 0x1FFF0301` + cold-boot `0c45:7040`), `MockIspDevice`, and 10-stage atomic ISP update/recovery pipeline | `FirmwareContainerFormat` (`Pe32Exe`, `IntelHex`, `RawBin`), `FirmwareImage`, `FirmwareInspection`, `FirmwareValidationOpts`, `FirmwareVersion` (`BcdVersion`), `IspTransport`, `MockIspDevice`, `FirmwareUpdateOpts`, `FirmwarePhase`, `FirmwareUpdateReport`, `FirmwareError` |
 | `validation` | Strict pre-flight runtime table validators (exact mirror of `c989m/restore.py`: sizes, `0xaa 0x55` tails, lighting mode records `0..19` + chunk 17, zero padding, `0x80` per-key prefixes, Smart Wheel `0..5` bounds) | `ValidationResult { valid, errors, warnings, checksum }`, `validate_table(id, &[u8])` |
 | `codec` | Encoding/decoding of 4-byte keymap entries, 16-byte lighting mode records, 4-byte Smart Wheel records (`0..5`: `Volume`, `Task Switcher`, `Vertical Scroll`, `Display Brightness`, `Horizontal Scroll`, `Keyboard Backlight`), RGB hex | `KeyBinding` enum (`Default`, `Blank`, `Key { mods, usage }`, `Mouse(u8)`, `Consumer(u16)`, `HostTrigger(u8)`, `Raw([u8; 4])`), `LightMode`, `LightRecord`, `WheelFunc`, `WheelSlot`, `Rgb` |
-| `keymap` | 159-slot keymap & 144-slot LED matrices (exact parity with `c989m/keymap.py`), **`114 / 114 (100%)` hardware-verified per-key LED slots** + 13 directly verified keymap anchors & 101 LED-corroborated keymap slots, aliases | `SlotInfo`, `VerificationStatus` (`Verified`, `Corroborated`), `resolve_key_slot`, `resolve_led_slot`, `slot_label` |
+| `keymap` | 159-slot keymap & 144-slot LED matrices covering all 114 physical keys in the 18-column row stride (exact parity with `c989m/keymap.py`; zero `VerificationStatus` scaffolding), aliases | `SlotInfo { slot, name, row, col, section, aliases }`, `resolve_key_slot`, `resolve_led_slot`, `key_slot_label`, `led_slot_label` |
 | `layout` | Physical 2D ergonomic geometry of the Cloud Nine C989M for rendering & hit-testing | `PhysicalKey { id, label, sublabel, slot: Option<u8>, x, y, w, h, angle_deg, cluster, locked }`, `LightingZone` presets (`All`, `Wasd`, `Qwerdf`, `Digits`, `Numpad`, `Macros`, `Arrows`) |
 | `diff` | Byte-level + semantic diff between two `DeviceTables` snapshots | `TableDiff { table, changed_bytes, details: Vec<String> }`, `DeviceDiff` |
 | `profile` | 100% `c989mctl`-compatible TOML & JSON declarative profiles + local profile library manager | `Profile`, `load_profile`, `export_profile`, `plan_profile`, `ProfileLibrary` (`~/.config/c989m/profiles/`) |
 | `backup` | 5-table `.bin` directory / single-file discovery, `fsync`-persisted pre-flash backup writer, pre-flight validation, diff-only restore | `discover_backups`, `write_backup`, `write_atomic_fw_backup`, `plan_restore`, `apply_restore` |
-| `probe` | 6-color batch LED hardware tester across all 114 verified physical LEDs with mandatory pre-write `0x12` backup & restore | `PROBE_PALETTE`, `ProbeGroup`, `ProbeBatch`, `build_probe_lighting`, `save_original_lighting` |
+| `probe` | 6-color batch LED Hardware Tester across the 12 physical key groups (`Macros`, `Nav`, `Numpad`, `Bottom`, `Row0`..`Row6`, `All`) with mandatory pre-write `0x12` backup & restore | `PROBE_PALETTE`, `ProbeGroup`, `ProbeEntry`, `ProbeBatch`, `build_probe_lighting`, `save_original_lighting` |
 | `diagnostics` | Read-only host environment checks (`#[cfg(target_os = "linux")]` + stub on non-Linux targets) covering runtime `0c45:8006` & BootROM `0c45:7040` USB enumeration, `udev` `if00` `uaccess` coverage for both PIDs, and `F13`–`F24` HID-BPF byte `0x3c == 0xff` | `HostDiagnostics`, `UsbPresence` (`Runtime8006`, `BootRom7040`, `Missing`), `CheckStatus` (`Ok`, `Warning`, `Error`, `NotApplicable`), `DiagnosticCheck { title, status, summary, fix_command }` |
 
 ### 2.2 Cross-Language Compatibility Contract (Python `c989mctl` ↔ Rust `c989m-core`)
 
+- **100% Standalone Independence (Zero Cross-Stack Dependency):** `c989m-gui` (Rust, built directly on `c989m-core`) and `c989mctl` (Python 3.11+ stdlib) are completely independent native implementations with **zero build-time or runtime dependency on each other**. Neither binary invokes the other as a subprocess; GUI users need zero Python runtime, and CLI/headless users need zero Rust binary. Interoperability is purely contract-based via identical wire protocols, file formats, and an optional advisory lockfile.
 - **Binary table backups (`.bin`):** Identical filenames (`top_0x10.bin`, `lighting_0x12.bin`, `settings_0x16.bin`, `wheel_0x24.bin`, `fn_0x26.bin`), identical byte layouts across internal `SN32F248B` NOR flash `0x9080..0xA6BF`, identical `0xaa 0x55` tail positions, and identical 16-bit LE byte-sum checksums (`04 02`).
 - **Firmware ingestion, inspection & ISP state machine (`c989m/firmware.py` ↔ `c989m_core::firmware`):**
   - Both stacks decode official `C989_FW_Upgrade_V*.exe` (`PE32` `.rsrc` `RT_RCDATA/4011` PKZIP → `Settings\UISettings.ini` + `Settings\FWFiles\SN32F240B_32.hex`), standalone `.hex` (`I32HEX`), and raw `64 KiB` `.bin` images purely in memory with zero external tools (`wine`, `7z`, `wrestool`).
   - Both stacks enforce **`0x00` gap fill** across unpopulated internal NOR flash (`0xE660..0xFFFB`), yielding identical 64 KiB SHA-256 digests (`f1ab212de3f3...` for `v1.82`) and identical 16-bit LE **halfword** ISP checksums (`sum(uint16_le) & 0xFFFF == 0x7855` for `v1.82`, avoiding the `0xFF`-fill `0x6B87` trap).
   - Both stacks enforce identical `SR-7`–`SR-11` safety guardrails, query live firmware versions consistently via runtime `04 05` (`0x9008..0x9009` LE BCD) + USB `bcdDevice`, and write pre-flash safety backups in the exact same 5-file `.bin` format under `${XDG_STATE_HOME:-~/.local/state}/c989m/fw-backups/<timestamp>/` so a backup written by `c989m-gui` can be restored by `c989mctl restore` (or `c989mctl firmware update --restore-from`) and vice versa.
 - **Declarative profiles (`.toml` / `.json`):** Identical schema (`[meta]`, `[lighting]`, `[lighting.per_key]`, `[wheel]`, `[keymap.top]`, `[keymap.fn]`, `[settings]`), Smart Wheel function names (`volume`, `task`, `scroll`, `brightness`, `hscroll`, `backlight`), and key-spec syntax (`f13`, `ctrl+shift+x`, `mouse:back`, `consumer:0x0183`, `blank`, `default`, `raw:XXXXXXXX`).
-- **Keymap & LED matrix (`114 / 114` verified LEDs):** Canonical names, aliases, slot numbers (`0..158` keymap, `0..143` LED), and verification flags stay in strict parity with `c989m/keymap.py` (enforced via shared fixture tests in `cargo test` and Python unit tests).
-- **Cross-process HID lock (`c989mctl.lock`):** `HidapiTransport`, `c989mctl`, and `hypr/c989m-hook.sh` all synchronize on `${XDG_RUNTIME_DIR:-/tmp}/c989mctl.lock` via `flock`, holding the exclusive lock across individual `04 18` table sessions and across the **entire** multi-second firmware backup → ISP flash → USB reboot → 5-table restore pipeline (`SR-11`).
+- **Keymap & LED matrix (114 physical keys, 18-column stride):** Canonical names, aliases, logical sections, and slot numbers (`0..158` keymap, `0..143` LED) stay in strict parity between `c989m-core/src/keymap.rs` and `c989m/keymap.py` as clean `(slot, name, row, col, section, aliases)` records (zero `VerificationStatus` / per-slot provenance-note scaffolding, enforced via shared fixture tests in `cargo test` and Python unit tests).
+- **Cross-process advisory HID lock (`c989mctl.lock`):** `$XDG_RUNTIME_DIR/c989mctl.lock` (with `$C989M_LOCK_FILE` override and per-UID `/tmp/c989mctl-<uid>.lock` fallback) is strictly an optional OS-level advisory USB bus traffic light — never an IPC coupling between Rust and Python — so concurrent processes like background Hyprland RGB mode hooks (`hypr/c989m-hook.sh`) or simultaneous CLI/GUI invocations cannot inject a `04 18` packet mid-transaction or mid-firmware-flash (`SR-11`, holding `flock` continuously across backup → ISP flash → USB reboot → 5-table restore).
 
 ### 2.3 Runtime Table Write Safety Pipeline (`04 18` → `04 f0`)
 
@@ -180,7 +181,7 @@ Directly addresses the goal of looking **crisp, vibrant, intentional, and approa
 | `text_muted` | `#6E7B91` | Hints, matrix coordinates, disabled text |
 | `accent_cyan` | `#22D3EE` | Active nav indicator, selected keycap glow ring, sliders, focus states |
 | `accent_magenta` | `#E040FB` | Cloud Nine signature accent: modified-key dot, `Fn` layer indicator, primary **Apply** CTA |
-| `status_ok` | `#34D399` | Connected / Ready / Verified (`114/114` LEDs & `SR-7` image pass) badges |
+| `status_ok` | `#34D399` | Connected / Ready / Validated (`SR-3` table & `SR-7` firmware pass) badges |
 | `status_warn` | `#FBBF24` | `0c45:7040` BootROM Recovery Mode banner, BPF patch missing, pending changes |
 | `status_err` | `#F87171` | Validation errors, permission denied, pre-`0x07` checksum mismatch alert |
 
@@ -188,6 +189,7 @@ Directly addresses the goal of looking **crisp, vibrant, intentional, and approa
 - **Embedded Fonts (`rust/assets/fonts/`, zero system-font guesswork):**
   - UI Sans: **`Fira Sans`** (`Regular` + `SemiBold`, SIL OFL-1.1) embedded via `include_bytes!` for crisp labels, headings, badges, and keycap legends.
   - Technical Mono: **`DejaVu Sans Mono`** embedded for RGB/BCD hex codes (`#22D3EE`, `0x7855`), SHA-256 digests, slot coordinates (`slot 17 · r0,c17`), diff previews, `settings_0x16.bin` hex inspection, and copyable Linux setup commands.
+  - **Self-Contained Single-Binary License Compliance (`OFL-1.1` Condition 2 & MIT):** Both the project `LICENSE` (MIT) and `rust/assets/fonts/LICENSES.txt` (`Fira Sans` SIL OFL-1.1 + `DejaVu Sans Mono` Bitstream Vera / Arev notices) are embedded directly into `c989m-gui` via `include_str!`, viewable offline from the terminal via `c989m-gui --licenses` and inside **System → About** (*"View MIT & Font Licenses"*), ensuring legal redistribution compliance even when `c989m-gui` is copied as a standalone executable.
 - **Custom Vector Icons:** Crisp geometric `egui::Painter` icons for the 6 nav rail buttons (gear, profile card, keyboard grid, sun/LED, Smart Wheel ring, crosshair LED tester) plus lock/check/copy/refresh/chip icons—never raw Unicode emoji fallback glitches across Linux setups!
 
 ### 3.3 Window Layout Blueprint (`1240 × 820` default, responsive down to `960 × 680`)
@@ -224,7 +226,7 @@ Directly addresses the goal of looking **crisp, vibrant, intentional, and approa
 2. **Layout (`[⌨]`) — Top & Fn Keymap Editor**
    - Top segmented toggle switches `Top Layer` (Cyan accent) vs `Fn Layer` (Magenta accent).
    - Clicking any remappable key highlights it with a crisp cyan selection ring and populates the lower inspector:
-     - **Selected Key Header:** `M1 · slot 17 (r0, c17) · Verified · Currently: F13` + quick buttons `[Reset to Default]` `[Disable / Blank]`
+     - **Selected Key Header:** `M1 · slot 17 (r0, c17) · Top Layer · Binding: f13` + quick buttons `[Reset to Default]` `[Disable / Blank]`
      - **Tabbed Key Palette:**
        - *Standard Keys:* Organized groups matching ErgoFS (`Character`, `Number`, `Function F1–F12`, `Extended F13–F24`, `Arrows`, `Modifiers`, `Navigation & Other`, `Numpad`) — plus **Modifier Chord checkboxes** (`Ctrl`, `Shift`, `Alt`, `Super` + L/R toggle) that combine with any clicked key!
        - *Mouse:* `Left`, `Right`, `Middle`, `Back`, `Forward`
@@ -247,10 +249,9 @@ Directly addresses the goal of looking **crisp, vibrant, intentional, and approa
    - Left/Center: Custom-drawn **Smart Wheel** metallic notched dial with 4 glowing radial indicator orbs (`1`–`4`) connected to function dropdowns covering **all 6 hardware-verified modes (`0..5`)**: `0` `Volume`, `1` `Task Switcher`, `2` `Vertical Scroll`, `3` `Display Brightness`, `4` `Horizontal Scroll` (`hscroll`), and `5` `Keyboard Backlight` (`backlight`).
    - Right: Shared HSV Color Wheel + swatches + Hex/R/G/B editor bound to the currently selected dial slot (`1`–`4`).
 
-5. **LED Tester (`[⌖]`) — Built-In 6-Color Hardware LED Verifier**
-   - Visual per-key RGB auditing and diagnostic tool mirroring `c989mctl probe`:
-     - Displays **`114 / 114 (100%)` hardware-verified LED matrix** status badge.
-     - Physical test group selector (`Macros`, `Nav`, `Numpad`, `Bottom`, `Row 0..6`, `All`) with batch stepping (`Batch k of N`, up to 6 keys per batch).
+5. **LED Tester (`[⌖]`) — Built-In 6-Color LED Hardware Tester**
+   - Flash-frugal physical RGB switch and matrix sanity-checker mirroring `c989mctl probe` (letting any C989M owner test their unit cleanly with zero per-slot verification-status clutter):
+     - Physical test group selector (`Macros`, `Nav`, `Numpad`, `Bottom`, `Row 0..6`, `All`) with batch stepping (`Batch k of N`, up to 6 keys per batch) and probe brightness selector.
      - Renders the 6-color batch legend card (`RED`, `GREEN`, `BLUE`, `YELLOW`, `CYAN`, `MAGENTA`) synchronized with live highlights on the split keyboard canvas.
      - **[Light Batch on Keyboard]** (automatically backs up `0x12` lighting to `~/.cache/c989m/probe-restore-0x12.bin` before writing) and prominent **[Restore Original Lighting]** button!
 
@@ -268,7 +269,7 @@ Directly addresses the goal of looking **crisp, vibrant, intentional, and approa
    - **Backup & Validated Restore Card:**
      - **[Backup All 5 Tables…]** and **[Restore from Backup…]** (100% byte-compatible with `c989mctl backup` / `c989mctl restore`, running strict `SR-3` validation before any write).
    - **Layer Maintenance, Settings (`0x16`) Read-Only Hex Inspector & About Cards:**
-     - **[Reset Top Layer to Defaults]** / **[Reset Fn Layer to Defaults]** (staged into `WorkingTables` for diff review), read-only `settings_0x16.bin` 64-byte hex & `aa 55` tail inspector (`Fn Momentary/Toggle` kept read-only until byte-verified on hardware), app version, and MIT license info.
+     - **[Reset Top Layer to Defaults]** / **[Reset Fn Layer to Defaults]** (staged into `WorkingTables` for diff review), read-only `settings_0x16.bin` 64-byte hex & `aa 55` tail inspector (`Fn Momentary/Toggle` kept read-only until byte-verified on hardware), app version, MIT + embedded font attribution summary, and a **[View MIT & Font Licenses]** viewer rendering the compile-time embedded `LICENSE` and `rust/assets/fonts/LICENSES.txt` texts directly from the single binary (mirroring `c989m-gui --licenses` to satisfy `OFL-1.1` Condition 2).
 
 7. **Modals: Review & Apply, Firmware Flash Confirmation & Progress, and Native Setup Checklist**
    - **Review & Apply Modal (Routine Table Writes):** Triggered by top-bar **Apply** (unless `skip_apply_confirm = true` in `gui.toml`, in which case **Apply** runs the 5-gate diff-only write directly). Lists each table (`Will flash` in magenta vs `Unchanged` in muted gray), human-readable slot/LED/wheel diffs, internal NOR flash write summary (*"Will flash 1 of 5 tables"*), read-back verification toggle, *Skip this dialog next time* checkbox, and **[Cancel]** / **[Flash to Keyboard]** with live chunk progress.
@@ -293,7 +294,7 @@ To give scriptable and headless Linux users exact parity with `c989m-gui`:
 
 ## 4. Physical Split Keyboard Geometry Model
 
-To ensure the interactive keyboard canvas looks genuinely sharp and faithfully reflects the C989M ErgoFS hardware (verified from official ErgoFS geometry and 100% hardware-probed per-key LED slots):
+To ensure the interactive keyboard canvas looks genuinely sharp and faithfully reflects the C989M ErgoFS hardware (matching official ErgoFS geometry and 18-column matrix coordinates proven on retail C989M `v1.82` hardware):
 
 - **Coordinate Unit (`1u`):** Standard 1u keycap pitch = `1.0` logical unit (rendered dynamically from available canvas width, typically `38–48 px` per `1u`, with `3 px` inter-key gap and `5 px` corner radius).
 - **Split Ergonomic Geometry:**
@@ -304,7 +305,7 @@ To ensure the interactive keyboard canvas looks genuinely sharp and faithfully r
     4. **Navigation & System Cluster:** `PrtSc ScrLk Pause`, `Ins Home PgUp`, `Del End PgDn`, inverted-T `↑ ← ↓ →`.
     5. **Numpad Cluster:** `Num / * -`, `7 8 9`, tall `2u` `+`, `4 5 6`, `1 2 3`, tall `2u` `Enter`, wide `2u` `0`, `.`.
 - **Hit-Testing:** Because each `PhysicalKey` stores its exact `(x, y, w, h)` rect (and optional rotation transform), both click selection and drag-to-paint hit-testing operate directly on the same geometry table—zero drift between what is drawn and what is clickable!
-- **Slot Honesty (`114 / 114` Verified LED Matrix):** Every `PhysicalKey` binds to `c989m-core::keymap`. All **`114 / 114 (100%)`** mapped per-key LED slots are hardware-verified on physical C989M (`v1.82`) hardware (including corrected slots `KP_7..KP_9 = 50..52`, `BACKSLASH = 67`, `ENTER = 85`, `LEFT..RIGHT = 99..102`), alongside 13 directly verified keymap anchors and 101 keymap slots corroborated by the 100% verified LED matrix.
+- **114-Key Physical Matrix Binding & Single-Unit Provenance (*YMMV*):** Every `PhysicalKey` binds to a clean `SlotInfo { slot, name, row, col, section, aliases }` entry in `c989m-core::keymap` covering the 114 physical keys in the 18-column matrix (including non-obvious coordinates `KP_7..KP_9 = 50..52`, `BACKSLASH = 67`, `ENTER = 85`, `LEFT..RIGHT = 99..102`, plus the hardware-only `☀` Backlight switch). Because all matrix coordinates, flash offsets, and ISP sequences were proven on a single retail C989M unit (`0c45:8006`, `v1.82`), development-era `VerificationStatus` scaffolding is omitted in favor of concise single-unit hardware provenance notes and the built-in 6-Color LED Hardware Tester.
 
 ---
 

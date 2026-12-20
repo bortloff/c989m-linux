@@ -13,6 +13,9 @@
   - `if01` (runtime `0c45:8006`): 268-byte NKRO + Consumer Control + System Control + Mouse + Smart Wheel dial (`FeatureReportByteLength = 0`).
   - `if00` (cold-boot Mask-ROM ISP `0c45:7040`): Single vendor HID interface (`UsagePage = 0xFF00`) exposing the 64-byte ISP Feature Report (Report ID `0x00`, `FeatureReportByteLength = 65`).
 
+> **Single-Unit Hardware Notice (*Works On My Machine / YMMV*):**
+> All runtime protocol opcodes (`04 18`, `04 05`, `04 10`–`04 27`, `04 02`, `04 f0`), internal NOR flash offsets (`0x9000..0xA6BF`), 114-key 18-column matrix coordinates, HID-BPF report descriptor fixup (`79 B` `if00`, byte `60: 0x65 -> 0xff`), and `SN32F248B` Mask-ROM ISP sequences (`AA 42 89 5A FF 71 62 CC` → `bx 0x1FFF0301`, `0x00` gap fill, `0x7855` halfword checksum) were reverse-engineered and hardware-proven on a **single retail Cloud Nine C989M unit** (`USB 0c45:8006`, firmware `1.82` / `1.82.0.0`). Other production batches, PCB revisions, firmware versions, or sibling PIDs (`0c45:8009`) have not been hardware-tested by the author. Strict pre-flight structural and checksum gates (`SR-1`–`SR-11`) refuse unexpected chip IDs, descriptors, or table layouts before touching flash, and the built-in **6-Color LED Hardware Tester** (`c989mctl probe` / `c989m-gui` **LED Tester**) lets any owner non-destructively sanity-check their unit.
+
 ### Internal `SN32F248B` NOR Flash Memory Map (`0x0000..0xFFFF`)
 
 | Flash Address | Size (`64 B` Pages) | Runtime Op (R / W) | Verified Region & `v1.82` Contents |
@@ -97,7 +100,7 @@ The live firmware version (`1.82` -> BCD `0x0182`, little-endian `82 01`) is exp
 - **Chunks 0–4 (bytes `0..319`):** 20 × 16-byte mode presets (`0x01`–`0x13` built-in effects, `0x80` User Define at index 19 / offset `304`).
   - Record layout: `[mode_id, R, G, B, 0, 0, 0, 0, rainbow(0/1), brightness(0..6), speed(0..9), 0, 0, 0, 0xaa, 0x55]`
 - **Chunks 5–7 (bytes `320..511`):** Zero padding.
-- **Chunks 8–16 (bytes `512..1087`):** 144 × 4-byte per-key LED slots (`80 R G B`). Same 18-column stride (**114 / 114 (100%)** mapped LED slots hardware-verified, including corrected slots `KP_7=50`, `KP_8=51`, `KP_9=52`, `BACKSLASH=67`, `ENTER=85`, `LEFT=99`, `DOWN=100`, `UP=101`, `RIGHT=102`).
+- **Chunks 8–16 (bytes `512..1087`):** 144 × 4-byte per-key LED slots (`80 R G B`). Same 18-column stride covering all 114 physical keys (including non-obvious coordinates `KP_7=50`, `KP_8=51`, `KP_9=52`, `BACKSLASH=67`, `ENTER=85`, `LEFT=99`, `DOWN=100`, `UP=101`, `RIGHT=102`).
 - **Chunk 17 (bytes `1088..1151`):** Bytes `0..15` repeat the active mode's 16-byte record; rest zero.
 
 ### Smart Wheel (`0x24`/`0x25`)
@@ -201,9 +204,9 @@ All ISP packets below are 64-byte Feature Report payloads `P[0..63]` preceded by
 - Supported subcommands (non-root via `udev/70-c989m.rules`):
   - `status`, `rgb`, `perkey` (now accepts key names as well as slot numbers), `wheel`, `remap` (accepts full keymap names/aliases), `backup`.
   - `restore [DIR_OR_FILE]` (`c989m/restore.py`): strict pre-flight size, `aa 55` tail, lighting mode/padding/per-key prefix, and wheel bounds validation before any device I/O; skips unchanged tables by default, supports `--dry-run`, `--validate-only`, `--table`, `--force-all`, and read-back verification.
-  - `keys` (`c989m/keymap.py`): offline physical matrix inspector (`--grid`, `--lookup`, `--kind`, `--status`) covering 114 mapped physical keys across the 18-column row stride (rows `0..6`, slots `0..125`), with **114 / 114 (100%)** per-key LED slots hardware-verified via `lighting_0x12.bin` + live 6-color LED probes (0 remaining inferred LED slots; including corrected slots `KP_7..KP_9 = 50..52`, `BACKSLASH = 67`, `ENTER = 85`, `LEFT = 99`, `DOWN = 100`, `UP = 101`, `RIGHT = 102`), plus 13 directly verified keymap anchors (`M1`–`M4`, `COPY`, `PASTE`, `CUT`, `SELECT_ALL`, `F1`–`F5`) and 101 keymap slots corroborated by the 100% verified LED matrix.
+  - `keys` (`c989m/keymap.py`): offline physical matrix inspector (`--grid`, `--lookup`, `--kind`) covering the 114 physical keys across the 18-column row stride (rows `0..6`, keymap slots `0..158`, per-key LED slots `0..143`, including non-obvious coordinates `KP_7..KP_9 = 50..52`, `BACKSLASH = 67`, `ENTER = 85`, `LEFT = 99`, `DOWN = 100`, `UP = 101`, `RIGHT = 102`).
   - `profile {validate,diff,apply,export}` (`c989m/profile.py`, example in `examples/profile.toml`): declarative TOML & JSON profiles with diff-only flashing (skips unchanged tables to avoid internal NOR flash wear) and idempotent TOML/JSON export.
-  - `probe {report,plan,light,restore}` (`c989m/probe.py`): flash-frugal 6-color batch LED hardware tester that saves original `0x12` lighting to `~/.cache/c989m/probe-restore-0x12.bin` before lighting a test batch and cleanly restores afterward.
+  - `probe {report,plan,light,restore}` (`c989m/probe.py`): flash-frugal 6-color batch LED hardware tester across physical key groups (`macros`, `nav`, `numpad`, `bottom`, `row0`..`row6`, `all`) that saves original `0x12` lighting to `~/.cache/c989m/probe-restore-0x12.bin` before lighting a test batch and cleanly restores afterward so any owner can sanity-check their unit.
   - `firmware {version,inspect,update}`: live firmware version query (`04 05` / `bcdDevice`), offline PE32 `.exe` / `.hex` / `.bin` firmware container inspector & validator, and full-safety SONiX `SN32F248B` ISP updater with automatic 5-table backup/restore and `0c45:7040` cold-boot Mask-ROM recovery.
 - **Hyprland Lua Integration (`hypr/`):** drop-in `hypr/c989m.lua` + `flock`-serialized `hypr/c989m-hook.sh` tailored for Hyprland 0.57.2+ Lua (`hyprland-de` `custom.d/regular/*.lua` + `HLDE.apps`/`matugen.lua`), with `F13`–`F20` binds and a `c989m` submap.
 - **Packaging (`pyproject.toml`, `packaging/PKGBUILD`, `packaging/PKGBUILD-gui`, `packaging/install-user.sh`):** PEP 621 stdlib-only Python package, Arch/CachyOS `PKGBUILD` (CLI) & `PKGBUILD-gui` (native GUI), and non-root `~/.local/bin/` user installer (with optional `--gui` desktop launcher install).
