@@ -828,6 +828,7 @@ mod tests {
         assert!(should_show_f13_bpf_warning(&state));
 
         state.diagnostics = Some(c989m_core::HostDiagnostics {
+            usb_mode: c989m_core::UsbPresence::Runtime8006,
             usb_present: CheckStatus::Ok,
             hidraw_access: CheckStatus::Ok,
             hid_bpf_patch: CheckStatus::Ok,
@@ -837,6 +838,7 @@ mod tests {
         assert!(!should_show_f13_bpf_warning(&state));
 
         state.diagnostics = Some(c989m_core::HostDiagnostics {
+            usb_mode: c989m_core::UsbPresence::Runtime8006,
             usb_present: CheckStatus::Ok,
             hidraw_access: CheckStatus::Ok,
             hid_bpf_patch: CheckStatus::Warning,

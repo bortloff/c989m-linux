@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import dataclasses
 import io
 import pathlib
 import unittest
@@ -15,12 +16,17 @@ BACKUPS_DIR = REPO_ROOT / "backups"
 
 
 class TestKeymapAnchorsAndIntegrity(unittest.TestCase):
-    def test_constants(self) -> None:
+    def test_constants_and_clean_slot_info_schema(self) -> None:
         self.assertEqual(keymap.KEYMAP_SLOTS, 159)
         self.assertEqual(keymap.LED_SLOTS, 144)
         self.assertEqual(keymap.MATRIX_COLS, 18)
+        self.assertEqual(len(keymap.KEYMAP_SLOTS_INFO), 114)
+        self.assertEqual(len(keymap.LED_SLOTS_INFO), 114)
 
-    def test_verified_keymap_hardware_anchors(self) -> None:
+        field_names = tuple(f.name for f in dataclasses.fields(keymap.SlotInfo))
+        self.assertEqual(field_names, ("slot", "name", "row", "col", "section", "aliases"))
+
+    def test_left_column_and_macro_hardware_anchors(self) -> None:
         expected = {
             "M1": 17,
             "M2": 35,
@@ -34,49 +40,37 @@ class TestKeymapAnchorsAndIntegrity(unittest.TestCase):
         for name, slot in expected.items():
             self.assertEqual(keymap.KEYMAP_NAME_TO_SLOT[name], slot)
             self.assertEqual(keymap.KEYMAP_SLOT_TO_NAME[slot], name)
-            self.assertEqual(keymap.KEYMAP_SLOT_STATUS[slot], "verified")
             info = keymap.KEYMAP_SLOTS_INFO[slot]
             self.assertEqual(info.name, name)
-            self.assertEqual(info.status, "verified")
             self.assertEqual((info.row, info.col), divmod(slot, 18))
 
-    def test_verified_led_hardware_anchors(self) -> None:
-        # 9 corrected live-probed matrix positions
-        corrected = {
-            "KP_7": (50, "verified"),
-            "KP_8": (51, "verified"),
-            "KP_9": (52, "verified"),
-            "BACKSLASH": (67, "verified"),
-            "ENTER": (85, "verified"),
-            "LEFT": (99, "verified"),
-            "DOWN": (100, "verified"),
-            "UP": (101, "verified"),
-            "RIGHT": (102, "verified"),
+    def test_non_obvious_led_and_matrix_coordinates(self) -> None:
+        anchors = {
+            "KP_7": 50,
+            "KP_8": 51,
+            "KP_9": 52,
+            "BACKSLASH": 67,
+            "ENTER": 85,
+            "LSPACE": 94,
+            "LEFT": 99,
+            "DOWN": 100,
+            "UP": 101,
+            "RIGHT": 102,
+            "RSPACE": 109,
         }
-        for name, (slot, expected_status) in corrected.items():
+        for name, slot in anchors.items():
             self.assertEqual(keymap.KEYMAP_NAME_TO_SLOT[name], slot)
             self.assertEqual(keymap.KEYMAP_SLOT_TO_NAME[slot], name)
             self.assertEqual(keymap.LED_NAME_TO_SLOT[name], slot)
             self.assertEqual(keymap.LED_SLOT_TO_NAME[slot], name)
-            self.assertEqual(keymap.LED_SLOT_STATUS[slot], expected_status)
             info = keymap.LED_SLOTS_INFO[slot]
             self.assertEqual(info.name, name)
-            self.assertEqual(info.status, expected_status)
             self.assertEqual((info.row, info.col), divmod(slot, 18))
-
-        # All 114 / 114 LED slots are hardware-verified (0 inferred)
-        verified_leds = {s for s, st in keymap.LED_SLOT_STATUS.items() if st == "verified"}
-        inferred_leds = {s for s, st in keymap.LED_SLOT_STATUS.items() if st == "inferred"}
-        self.assertEqual(len(verified_leds), 114)
-        self.assertEqual(inferred_leds, set())
-        self.assertEqual(keymap.LED_SLOT_TO_NAME[99], "LEFT")
-        self.assertEqual(verified_leds | inferred_leds, set(keymap.LED_SLOTS_INFO.keys()))
 
     def test_uniqueness_bounds_and_consistency(self) -> None:
         # Keymap bijection & bounds
         self.assertEqual(len(keymap.KEYMAP_NAME_TO_SLOT), len(keymap.KEYMAP_SLOT_TO_NAME))
         self.assertEqual(len(keymap.KEYMAP_NAME_TO_SLOT), len(keymap.KEYMAP_SLOTS_INFO))
-        self.assertEqual(len(keymap.KEYMAP_NAME_TO_SLOT), len(keymap.KEYMAP_SLOT_STATUS))
         for name, slot in keymap.KEYMAP_NAME_TO_SLOT.items():
             self.assertGreaterEqual(slot, 0)
             self.assertLess(slot, keymap.KEYMAP_SLOTS)
@@ -85,13 +79,10 @@ class TestKeymapAnchorsAndIntegrity(unittest.TestCase):
             self.assertEqual(info.slot, slot)
             self.assertEqual(info.name, name)
             self.assertEqual((info.row, info.col), divmod(slot, keymap.MATRIX_COLS))
-            self.assertIn(info.status, ("verified", "inferred"))
-            self.assertEqual(keymap.KEYMAP_SLOT_STATUS[slot], info.status)
 
         # LED bijection & bounds
         self.assertEqual(len(keymap.LED_NAME_TO_SLOT), len(keymap.LED_SLOT_TO_NAME))
         self.assertEqual(len(keymap.LED_NAME_TO_SLOT), len(keymap.LED_SLOTS_INFO))
-        self.assertEqual(len(keymap.LED_NAME_TO_SLOT), len(keymap.LED_SLOT_STATUS))
         for name, slot in keymap.LED_NAME_TO_SLOT.items():
             self.assertGreaterEqual(slot, 0)
             self.assertLess(slot, keymap.LED_SLOTS)
@@ -100,8 +91,6 @@ class TestKeymapAnchorsAndIntegrity(unittest.TestCase):
             self.assertEqual(info.slot, slot)
             self.assertEqual(info.name, name)
             self.assertEqual((info.row, info.col), divmod(slot, keymap.MATRIX_COLS))
-            self.assertIn(info.status, ("verified", "inferred"))
-            self.assertEqual(keymap.LED_SLOT_STATUS[slot], info.status)
 
     def test_alias_integrity(self) -> None:
         for alias, canonical in keymap.KEYMAP_ALIASES.items():
@@ -140,10 +129,8 @@ class TestBackupCrossCheck(unittest.TestCase):
                     f"Occupied fn_0x26.bin slot {slot} ({entry.hex()}) is not mapped!",
                 )
 
-        # Sanity check: fn_0x26.bin has 101 non-zero slots
         self.assertEqual(len(occupied_slots), 101)
 
-        # Functional Fn mappings proven by fn_0x26.bin
         expected_consumer = {
             2: ("F1", bytes([0x03, 0x83, 0x01, 0x00])),
             3: ("F2", bytes([0x03, 0xCD, 0x00, 0x00])),
@@ -154,7 +141,6 @@ class TestBackupCrossCheck(unittest.TestCase):
         for slot, (name, expected_bytes) in expected_consumer.items():
             self.assertEqual(raw[slot * 4 : slot * 4 + 4], expected_bytes)
             self.assertEqual(keymap.KEYMAP_SLOT_TO_NAME[slot], name)
-            self.assertEqual(keymap.KEYMAP_SLOT_STATUS[slot], "verified")
 
         # HID 0x47 (SCRLK) @ slot 112 (PRTSC) and HID 0x49 (INSERT) @ slot 115 (PAUSE)
         self.assertEqual(raw[112 * 4 : 112 * 4 + 4], b"\x02\x00\x47\x00")
@@ -166,7 +152,7 @@ class TestBackupCrossCheck(unittest.TestCase):
         self.assertEqual(keymap.resolve_key_slot("pause"), 115)
         self.assertEqual(keymap.resolve_key_slot("insert"), 116)
 
-    def test_top_0x10_overrides_match_verified_slots(self) -> None:
+    def test_top_0x10_overrides_match_mapped_slots(self) -> None:
         raw = (BACKUPS_DIR / "top_0x10.bin").read_bytes()
         self.assertEqual(len(raw), 640)
         overridden = {
@@ -176,9 +162,9 @@ class TestBackupCrossCheck(unittest.TestCase):
         }
         self.assertEqual(overridden, {17, 18, 35, 36, 53, 54, 71, 90})
         for slot in overridden:
-            self.assertEqual(keymap.KEYMAP_SLOT_STATUS[slot], "verified")
+            self.assertIn(slot, keymap.KEYMAP_SLOTS_INFO)
 
-    def test_lighting_0x12_lit_leds_match_verified_wasd(self) -> None:
+    def test_lighting_0x12_lit_leds_match_wasd(self) -> None:
         raw = (BACKUPS_DIR / "lighting_0x12.bin").read_bytes()
         self.assertEqual(len(raw), 1152)
         lit = {
@@ -187,8 +173,10 @@ class TestBackupCrossCheck(unittest.TestCase):
             if raw[512 + slot * 4 + 1 : 512 + slot * 4 + 4] != b"\x00\x00\x00"
         }
         self.assertEqual(lit, {39, 56, 57, 58})
-        for slot in lit:
-            self.assertEqual(keymap.LED_SLOT_STATUS[slot], "verified")
+        self.assertEqual(
+            [keymap.LED_SLOT_TO_NAME[s] for s in sorted(lit)],
+            ["W", "A", "S", "D"],
+        )
 
 
 class TestResolutionAndFormatting(unittest.TestCase):
@@ -258,25 +246,37 @@ class TestResolutionAndFormatting(unittest.TestCase):
         self.assertIsNotNone(led_info)
         assert led_info is not None
         self.assertEqual(led_info.slot, 39)
-        self.assertEqual(led_info.status, "verified")
+        self.assertEqual(led_info.section, "alpha")
         self.assertIsNone(keymap.get_led_info(150))
 
         km_all = keymap.list_slots("keymap")
-        km_ver = keymap.list_slots("keymap", status="verified")
-        km_inf = keymap.list_slots("keymap", status="inferred")
-        self.assertEqual(len(km_all), len(km_ver) + len(km_inf))
-        self.assertEqual(len(km_ver), 13)  # 8 left-column + F1..F5
-
-        led_ver = keymap.list_slots("led", status="verified")
-        led_inf = keymap.list_slots("led", status="inferred")
-        self.assertEqual(len(led_ver), 114)
-        self.assertEqual(led_inf, [])
-        self.assertTrue({"W", "A", "S", "D", "RSPACE", "LFN", "RFN", "BACKSPACE", "KP_7", "KP_8", "KP_9", "BACKSLASH", "ENTER", "LEFT", "DOWN", "UP", "RIGHT"}.issubset({it.name for it in led_ver}))
+        led_all = keymap.list_slots("led")
+        self.assertEqual(len(km_all), 114)
+        self.assertEqual(len(led_all), 114)
+        self.assertTrue(
+            {
+                "W",
+                "A",
+                "S",
+                "D",
+                "RSPACE",
+                "LFN",
+                "RFN",
+                "BACKSPACE",
+                "KP_7",
+                "KP_8",
+                "KP_9",
+                "BACKSLASH",
+                "ENTER",
+                "LEFT",
+                "DOWN",
+                "UP",
+                "RIGHT",
+            }.issubset({it.name for it in led_all})
+        )
 
         with self.assertRaises(ValueError):
             keymap.list_slots("invalid")
-        with self.assertRaises(ValueError):
-            keymap.list_slots("keymap", status="bogus")
 
     def test_format_matrix_report(self) -> None:
         rep_both = keymap.format_matrix_report("both")
@@ -284,18 +284,17 @@ class TestResolutionAndFormatting(unittest.TestCase):
         self.assertIn("Per-Key LED Matrix", rep_both)
         self.assertIn("M1", rep_both)
         self.assertIn("SELECT_ALL", rep_both)
+        self.assertIn("ALIASES", rep_both)
 
-        rep_grid = keymap.format_matrix_report("keymap", grid=True, status="verified")
+        rep_grid = keymap.format_matrix_report("keymap", grid=True)
         self.assertIn("r0:", rep_grid)
-        self.assertIn("M1*", rep_grid)
-        self.assertIn("F1*", rep_grid)
-        self.assertNotIn("F6", rep_grid)
+        self.assertIn("M1", rep_grid)
+        self.assertIn("F1", rep_grid)
+        self.assertIn("F6", rep_grid)
 
-        rep_led_grid = keymap.format_matrix_report("led", grid=True, status="verified")
-        self.assertIn("W*", rep_led_grid)
-        self.assertIn("A*", rep_led_grid)
-        self.assertIn("S*", rep_led_grid)
-        self.assertIn("D*", rep_led_grid)
+        rep_led_grid = keymap.format_matrix_report("led", grid=True)
+        for key_name in ("W", "A", "S", "D"):
+            self.assertIn(key_name, rep_led_grid)
 
         with self.assertRaises(ValueError):
             keymap.format_matrix_report("other")
@@ -305,21 +304,27 @@ class TestResolutionAndFormatting(unittest.TestCase):
         sub = ap.add_subparsers(dest="cmd", required=True)
         keymap.register_subcommand(sub)
 
+        # Removed --status flag must be rejected
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            with self.assertRaises(SystemExit):
+                ap.parse_args(["keys", "--status", "all"])
+
         # Table output with dev=None
-        args = ap.parse_args(["keys", "--kind", "keymap", "--status", "verified"])
+        args = ap.parse_args(["keys", "--kind", "keymap"])
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             keymap.cmd_keys(None, args)
         out = buf.getvalue()
         self.assertIn("M1", out)
-        self.assertIn("verified", out)
+        self.assertIn("Mapped: 114", out)
 
         # Grid output
         args = ap.parse_args(["keys", "--kind", "led", "--grid"])
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             keymap.cmd_keys(None, args)
-        self.assertIn("W*", buf.getvalue())
+        self.assertIn("ESC", buf.getvalue())
 
         # Lookup output
         args = ap.parse_args(["keys", "--lookup", "select-all"])
@@ -331,6 +336,13 @@ class TestResolutionAndFormatting(unittest.TestCase):
         self.assertIn("SELECT_ALL", out)
         self.assertIn("keymap:", out)
         self.assertIn("led:", out)
+
+        # Lookup unmapped valid slot
+        args = ap.parse_args(["keys", "--lookup", "slot0"])
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            keymap.cmd_keys(None, args)
+        self.assertIn("(unmapped)", buf.getvalue())
 
         # Lookup unknown raises ValueError
         args = ap.parse_args(["keys", "--lookup", "definitely_unknown"])

@@ -1,9 +1,9 @@
-"""Flash-frugal 6-color per-key LED hardware tester & matrix probe for Cloud Nine C989M.
+"""Flash-frugal 6-color per-key LED Hardware Tester for Cloud Nine C989M.
 
-Tests physical LEDs and matrix slot mappings from ``c989m.keymap`` on live
-hardware using up to 6 distinct colors per single SPI flash write (via the
-verified ``0x12``/``0x13`` lighting read-modify-write protocol only), with
-mandatory pre-write recovery backup and automatic restore safety.
+Lights physical LEDs from ``c989m.keymap`` across 12 physical groups using up to
+6 distinct colors per single internal-flash write (via the ``0x12``/``0x13``
+lighting read-modify-write protocol only), with a mandatory pre-write ``0x12``
+recovery backup and automatic restore safety.
 """
 
 from __future__ import annotations
@@ -33,6 +33,7 @@ from c989m.protocol import C989MDevice, TABLES, atomic_write_bytes, checksum16
 from c989m.restore import TableDiff, diff_table_bytes, validate_table_payload
 
 DEFAULT_BACKUP_PATH = "~/.cache/c989m/probe-restore-0x12.bin"
+DEFAULT_PROBE_GROUP = "numpad"
 
 # Maximally distinguishable 6-color palette on RGB mechanical switches.
 PROBE_PALETTE: list[tuple[str, str]] = [
@@ -45,10 +46,6 @@ PROBE_PALETTE: list[tuple[str, str]] = [
 ]
 
 _CURATED_GROUPS: dict[str, tuple[str, list[str]]] = {
-    "uncertain": (
-        "Remaining unverified LED slots (none — all 114/114 hardware-verified)",
-        [],
-    ),
     "macros": (
         "Left-column macro & edit keys",
         ["M1", "M2", "M3", "M4", "COPY", "PASTE", "CUT", "SELECT_ALL"],
@@ -103,9 +100,6 @@ def _build_probe_groups() -> tuple[dict[str, list[str]], dict[str, str]]:
         ]
         descriptions[row_name] = f"All mapped LED slots in physical row {row}"
 
-    groups["inferred"] = [info.name for info in list_slots("led", status="inferred")]
-    descriptions["inferred"] = "All mapped LED slots currently tagged inferred"
-
     groups["all"] = [info.name for info in list_slots("led")]
     descriptions["all"] = "All mapped LED slots"
 
@@ -125,8 +119,7 @@ class ProbeEntry:
     col: int
     color_name: str
     color_hex: str
-    status: str
-    note: str
+    section: str
 
 
 @dataclasses.dataclass(frozen=True)
@@ -167,7 +160,6 @@ def build_probe_batches(
     slots: list[str] | None = None,
     *,
     batch_size: int = 6,
-    only_inferred: bool = False,
 ) -> list[ProbeBatch]:
     """Resolve group or slot list, deduplicate preserving order, and chunk into batches."""
     if isinstance(batch_size, bool) or not isinstance(batch_size, int):
@@ -181,7 +173,7 @@ def build_probe_batches(
         raise ValueError("Specify either 'group' or 'slots', not both")
 
     if group is None and slots is None:
-        group = "uncertain"
+        group = DEFAULT_PROBE_GROUP
 
     if group is not None:
         key = group.strip().lower()
@@ -202,10 +194,6 @@ def build_probe_batches(
         if slot in seen:
             continue
         seen.add(slot)
-        if only_inferred:
-            info = LED_SLOTS_INFO.get(slot)
-            if info is None or info.status != "inferred":
-                continue
         deduped_slots.append(slot)
 
     if not deduped_slots:
@@ -226,13 +214,11 @@ def build_probe_batches(
             if info is not None:
                 label = info.name
                 row, col = info.row, info.col
-                status = info.status
-                note = info.note
+                section = info.section
             else:
                 label = led_slot_label(slot)
                 row, col = divmod(slot, MATRIX_COLS)
-                status = "unmapped"
-                note = "Unmapped LED matrix slot"
+                section = "unmapped"
             entries.append(
                 ProbeEntry(
                     slot=slot,
@@ -241,8 +227,7 @@ def build_probe_batches(
                     col=col,
                     color_name=color_name,
                     color_hex=color_hex,
-                    status=status,
-                    note=note,
+                    section=section,
                 )
             )
         batches.append(ProbeBatch(index=batch_idx, total_batches=total, entries=entries))
@@ -256,11 +241,11 @@ def format_batch_legend(batch: ProbeBatch) -> str:
     label_w = max(12, *(len(e.label) for e in batch.entries)) if batch.entries else 12
     header = (
         f"{'Color':<8s} | {'Hex':<7s} | {'Slot':>4s} | {'Pos':<6s} | "
-        f"{'Expected Key':<{label_w}s} | {'Status':<8s} | Note"
+        f"{'Expected Key':<{label_w}s} | Section"
     )
     sep = (
         f"{'-' * 8}-+-{'-' * 7}-+-{'-' * 4}-+-{'-' * 6}-+-"
-        f"{'-' * label_w}-+-{'-' * 8}-+-{'-' * 20}"
+        f"{'-' * label_w}-+-{'-' * 8}"
     )
     lines.append(header)
     lines.append(sep)
@@ -268,7 +253,7 @@ def format_batch_legend(batch: ProbeBatch) -> str:
         pos = f"r{e.row},c{e.col}"
         lines.append(
             f"{e.color_name:<8s} | {e.color_hex:<7s} | {e.slot:4d} | {pos:<6s} | "
-            f"{e.label:<{label_w}s} | {e.status:<8s} | {e.note}"
+            f"{e.label:<{label_w}s} | {e.section}"
         )
     return "\n".join(lines)
 
@@ -548,79 +533,42 @@ def restore_probe_lighting(
 
 
 def format_coverage_report() -> str:
-    """Summarize verified vs inferred slot coverage and 6-color batch counts."""
+    """Summarize mapped matrix coverage and 6-color LED Hardware Tester batch counts."""
     km_mapped = len(KEYMAP_SLOTS_INFO)
-    km_verified = sum(1 for info in KEYMAP_SLOTS_INFO.values() if info.status == "verified")
-    km_inferred = km_mapped - km_verified
-
     led_mapped = len(LED_SLOTS_INFO)
-    led_verified = sum(1 for info in LED_SLOTS_INFO.values() if info.status == "verified")
-    led_inferred = led_mapped - led_verified
-
     palette_size = len(PROBE_PALETTE)
     lines = [
-        "=== C989M Matrix Verification Coverage ===",
+        "=== C989M 6-Color LED Hardware Tester ===",
         (
             f"Keymap (0x10/0x26): {km_mapped}/{KEYMAP_SLOTS} mapped "
-            f"(verified: {km_verified}, inferred: {km_inferred}, "
-            f"unmapped: {KEYMAP_SLOTS - km_mapped})"
+            f"(unmapped: {KEYMAP_SLOTS - km_mapped})"
         ),
         (
             f"Per-Key LED (0x12): {led_mapped}/{LED_SLOTS} mapped "
-            f"(verified: {led_verified}, inferred: {led_inferred}, "
-            f"unmapped: {LED_SLOTS - led_mapped})"
+            f"(unmapped: {LED_SLOTS - led_mapped})"
         ),
         "",
-        f"Probe Groups ({palette_size} colors/flash: "
+        f"Probe Groups ({len(PROBE_GROUPS)} groups, {palette_size} colors/flash: "
         + ", ".join(name for name, _hex in PROBE_PALETTE)
         + "):",
-        (
-            f"{'GROUP':<10s} | {'KEYS':>4s} | {'VER':>3s} | {'INF':>3s} | "
-            f"{'BATCHES':>7s} | {'INF-ONLY':>8s} | DESCRIPTION"
-        ),
-        f"{'-' * 10}-+-{'-' * 4}-+-{'-' * 3}-+-{'-' * 3}-+-{'-' * 7}-+-{'-' * 8}-+-{'-' * 24}",
+        f"{'GROUP':<10s} | {'KEYS':>4s} | {'BATCHES':>7s} | DESCRIPTION",
+        f"{'-' * 10}-+-{'-' * 4}-+-{'-' * 7}-+-{'-' * 24}",
     ]
 
     for group_name, slot_names in PROBE_GROUPS.items():
-        resolved = [resolve_led_slot(s) for s in slot_names]
-        total = len(resolved)
-        ver = sum(
-            1
-            for s in resolved
-            if s in LED_SLOTS_INFO and LED_SLOTS_INFO[s].status == "verified"
-        )
-        inf = sum(
-            1
-            for s in resolved
-            if s in LED_SLOTS_INFO and LED_SLOTS_INFO[s].status == "inferred"
-        )
+        total = len(slot_names)
         batches_all = math.ceil(total / palette_size) if total else 0
-        batches_inf = math.ceil(inf / palette_size) if inf else 0
         desc = _PROBE_GROUP_DESCRIPTIONS.get(group_name, "")
-        lines.append(
-            f"{group_name:<10s} | {total:4d} | {ver:3d} | {inf:3d} | "
-            f"{batches_all:7d} | {batches_inf:8d} | {desc}"
-        )
+        lines.append(f"{group_name:<10s} | {total:4d} | {batches_all:7d} | {desc}")
 
-    if led_inferred == 0:
-        lines.extend(
-            [
-                "",
-                f"All {led_verified}/{led_mapped} mapped LED slots are hardware-verified (100%).",
-                "6-color LED hardware test quick start:",
-                "  c989mctl probe plan --group numpad",
-                "  c989mctl probe light --group numpad",
-            ]
-        )
-    else:
-        lines.extend(
-            [
-                "",
-                "Quick start (remaining unverified LED slot(s)):",
-                "  c989mctl probe plan --group uncertain",
-                "  c989mctl probe light --group uncertain",
-            ]
-        )
+    lines.extend(
+        [
+            "",
+            "6-color LED hardware test quick start:",
+            f"  c989mctl probe plan --group {DEFAULT_PROBE_GROUP}",
+            f"  c989mctl probe light --group {DEFAULT_PROBE_GROUP}",
+        ]
+    )
     return "\n".join(lines)
 
 
@@ -635,7 +583,7 @@ def _add_selection_args(parser: argparse.ArgumentParser) -> None:
         "--group",
         choices=list(PROBE_GROUPS.keys()),
         default=None,
-        help="Curated slot group to probe (default: uncertain)",
+        help=f"Physical LED group to probe (default: {DEFAULT_PROBE_GROUP})",
     )
     sel.add_argument(
         "--slots",
@@ -656,7 +604,7 @@ def register_subcommand(subparsers: argparse._SubParsersAction[Any]) -> argparse
 
     probe_sub.add_parser(
         "report",
-        help="Show verified vs inferred matrix coverage and batch counts (offline)",
+        help="Show mapped matrix coverage and per-group 6-color batch counts (offline)",
     )
 
     p_plan = probe_sub.add_parser(
@@ -669,11 +617,6 @@ def register_subcommand(subparsers: argparse._SubParsersAction[Any]) -> argparse
         type=int,
         default=len(PROBE_PALETTE),
         help=f"Keys per flash batch, 1..{len(PROBE_PALETTE)} (default: {len(PROBE_PALETTE)})",
-    )
-    p_plan.add_argument(
-        "--only-inferred",
-        action="store_true",
-        help="Include only LED slots currently tagged 'inferred'",
     )
 
     p_light = probe_sub.add_parser(
@@ -692,11 +635,6 @@ def register_subcommand(subparsers: argparse._SubParsersAction[Any]) -> argparse
         type=int,
         default=len(PROBE_PALETTE),
         help=f"Keys per flash batch, 1..{len(PROBE_PALETTE)} (default: {len(PROBE_PALETTE)})",
-    )
-    p_light.add_argument(
-        "--only-inferred",
-        action="store_true",
-        help="Include only LED slots currently tagged 'inferred'",
     )
     p_light.add_argument(
         "-b",
@@ -761,19 +699,6 @@ def _format_restore_command(backup_file_arg: str) -> str:
     return f"c989mctl probe restore --backup-file {shlex.quote(backup_file_arg)}"
 
 
-def _format_empty_batches_message(args: argparse.Namespace) -> str:
-    led_mapped = len(LED_SLOTS_INFO)
-    led_verified = sum(1 for info in LED_SLOTS_INFO.values() if info.status == "verified")
-    only_inferred = bool(getattr(args, "only_inferred", False))
-    group_name = (args.group or "uncertain").strip().lower() if args.slots is None else None
-    if led_verified == led_mapped and (only_inferred or group_name in ("uncertain", "inferred")):
-        return (
-            f"All {led_verified}/{led_mapped} mapped LED slots are hardware-verified. "
-            "No matching LED slots to probe (try --group numpad or --group macros to test LEDs)."
-        )
-    return "No matching LED slots to probe."
-
-
 def cmd_probe(dev: C989MDevice | None, args: argparse.Namespace) -> int:
     """Execute a `probe` CLI subcommand."""
     action = args.probe_cmd
@@ -787,14 +712,13 @@ def cmd_probe(dev: C989MDevice | None, args: argparse.Namespace) -> int:
             group=args.group,
             slots=args.slots,
             batch_size=args.batch_size,
-            only_inferred=bool(args.only_inferred),
         )
         if not batches:
-            print(_format_empty_batches_message(args))
+            print("No matching LED slots to probe.")
             return 0
         total_keys = sum(len(b.entries) for b in batches)
         source_desc = (
-            f"group={args.group or 'uncertain'}"
+            f"group={args.group or DEFAULT_PROBE_GROUP}"
             if args.slots is None
             else f"slots={len(args.slots)} specified"
         )
@@ -815,10 +739,9 @@ def cmd_probe(dev: C989MDevice | None, args: argparse.Namespace) -> int:
             group=args.group,
             slots=args.slots,
             batch_size=getattr(args, "batch_size", len(PROBE_PALETTE)),
-            only_inferred=bool(getattr(args, "only_inferred", False)),
         )
         if not batches:
-            print(_format_empty_batches_message(args))
+            print("No matching LED slots to probe.")
             return 0
         if not (1 <= args.batch <= len(batches)):
             raise ValueError(
@@ -923,6 +846,7 @@ def cmd_probe(dev: C989MDevice | None, args: argparse.Namespace) -> int:
 
 __all__ = [
     "DEFAULT_BACKUP_PATH",
+    "DEFAULT_PROBE_GROUP",
     "PROBE_GROUPS",
     "PROBE_PALETTE",
     "ProbeBatch",

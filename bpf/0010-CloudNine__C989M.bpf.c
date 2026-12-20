@@ -1,4 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Cloud Nine C989M (ErgoFS) — HID-BPF F13..F24 report descriptor fixup.
+ *
+ * Hardware provenance (*Works On My Machine / YMMV*): proven on a single
+ * retail Cloud Nine C989M unit (SONiX 0c45:8006, firmware 1.82.0.0, SN32F248B).
+ * Other production batches or the sibling 0c45:8009 PID are untested.
+ */
 #include "vmlinux.h"
 #include "hid_bpf.h"
 #include "hid_bpf_helpers.h"

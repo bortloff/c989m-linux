@@ -1,4 +1,8 @@
-//! 6-color per-key LED hardware tester & matrix probe with mandatory recovery backup.
+//! 6-color per-key LED Hardware Tester with mandatory `0x12` recovery backup.
+//!
+//! Lights up to 6 keys per batch (`RED`, `GREEN`, `BLUE`, `YELLOW`, `CYAN`, `MAGENTA`) across the
+//! 12 physical [`ProbeGroup`]s (`Macros`, `Nav`, `Numpad`, `Bottom`, `Row0`..`Row6`, `All`) so a
+//! user can visually confirm per-key RGB on their own unit. Mirrors `c989m/probe.py`.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -7,7 +11,7 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 use crate::codec::{Brightness, CodecError, LedSlot, Rgb};
-use crate::keymap::{self, LED_SLOTS, MATRIX_COLS, VerificationStatus};
+use crate::keymap::{self, LED_SLOTS, MATRIX_COLS};
 use crate::profile::atomic_write;
 use crate::protocol::{ProtocolError, TAIL_MAGIC, TableDevice, TableId};
 use crate::validation::{self, ValidationError};
@@ -21,8 +25,6 @@ pub const PROBE_PALETTE: [(&str, Rgb); 6] = [
     ("CYAN", Rgb::new(0x00, 0xFF, 0xFF)),
     ("MAGENTA", Rgb::new(0xFF, 0x00, 0xFF)),
 ];
-
-const GROUP_UNCERTAIN: &[&str] = &[];
 
 const GROUP_MACROS: &[&str] = &["M1", "M2", "M3", "M4", "COPY", "PASTE", "CUT", "SELECT_ALL"];
 
@@ -55,11 +57,9 @@ const GROUP_BOTTOM: &[&str] = &[
     "LFN", "LCTRL", "LWIN", "LALT", "LSPACE", "RSPACE", "RALT", "RFN", "MENU", "RCTRL",
 ];
 
-/// Curated slot groups available for 6-color LED probing.
+/// Curated physical slot groups available for the 6-color LED Hardware Tester.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ProbeGroup {
-    /// Remaining unverified LED slots (empty once all 114/114 slots are hardware-verified).
-    Uncertain,
     /// Left-column macro & edit keys.
     Macros,
     /// Navigation, system & arrow cluster.
@@ -82,16 +82,13 @@ pub enum ProbeGroup {
     Row5,
     /// Physical matrix row 6.
     Row6,
-    /// All mapped LED slots currently tagged inferred.
-    Inferred,
     /// All mapped LED slots.
     All,
 }
 
 impl ProbeGroup {
-    /// All 14 probe groups in canonical UI order.
-    pub const ALL: [Self; 14] = [
-        Self::Uncertain,
+    /// All 12 physical LED Tester groups in canonical UI order.
+    pub const ALL: [Self; 12] = [
         Self::Macros,
         Self::Nav,
         Self::Numpad,
@@ -103,14 +100,12 @@ impl ProbeGroup {
         Self::Row4,
         Self::Row5,
         Self::Row6,
-        Self::Inferred,
         Self::All,
     ];
 
     /// Canonical `c989mctl` CLI group name.
     pub const fn name(self) -> &'static str {
         match self {
-            Self::Uncertain => "uncertain",
             Self::Macros => "macros",
             Self::Nav => "nav",
             Self::Numpad => "numpad",
@@ -122,7 +117,6 @@ impl ProbeGroup {
             Self::Row4 => "row4",
             Self::Row5 => "row5",
             Self::Row6 => "row6",
-            Self::Inferred => "inferred",
             Self::All => "all",
         }
     }
@@ -130,7 +124,6 @@ impl ProbeGroup {
     /// Friendly display label for dropdowns.
     pub const fn display_name(self) -> &'static str {
         match self {
-            Self::Uncertain => "Remaining Unverified",
             Self::Macros => "Macros & Edit",
             Self::Nav => "Nav & Arrows",
             Self::Numpad => "Numpad",
@@ -142,7 +135,6 @@ impl ProbeGroup {
             Self::Row4 => "Row 4 (Shift)",
             Self::Row5 => "Row 5 (Bottom)",
             Self::Row6 => "Row 6 (Nav/Split)",
-            Self::Inferred => "All Inferred",
             Self::All => "All Mapped",
         }
     }
@@ -150,7 +142,6 @@ impl ProbeGroup {
     /// Human-readable description matching `c989m/probe.py`.
     pub const fn description(self) -> &'static str {
         match self {
-            Self::Uncertain => "Remaining unverified LED slots (all 114/114 hardware-verified)",
             Self::Macros => "Left-column macro & edit keys",
             Self::Nav => "Navigation, system & arrow cluster",
             Self::Numpad => "Full numpad block",
@@ -162,7 +153,6 @@ impl ProbeGroup {
             Self::Row4 => "All mapped LED slots in physical row 4",
             Self::Row5 => "All mapped LED slots in physical row 5",
             Self::Row6 => "All mapped LED slots in physical row 6",
-            Self::Inferred => "All mapped LED slots currently tagged inferred",
             Self::All => "All mapped LED slots",
         }
     }
@@ -196,10 +186,6 @@ pub struct ProbeEntry {
     pub color_name: &'static str,
     /// Assigned RGB color.
     pub color: Rgb,
-    /// Verification status (`None` for unmapped slots).
-    pub status: Option<VerificationStatus>,
-    /// Matrix provenance note.
-    pub note: String,
 }
 
 /// A single flash batch of up to 6 distinct-color LED probe entries.
@@ -333,7 +319,6 @@ fn collect_row_slots(row: u8) -> Result<Vec<LedSlot>, ProbeError> {
 
 fn resolve_group_slots(group: ProbeGroup) -> Result<Vec<LedSlot>, ProbeError> {
     match group {
-        ProbeGroup::Uncertain => resolve_named_group(GROUP_UNCERTAIN),
         ProbeGroup::Macros => resolve_named_group(GROUP_MACROS),
         ProbeGroup::Nav => resolve_named_group(GROUP_NAV),
         ProbeGroup::Numpad => resolve_named_group(GROUP_NUMPAD),
@@ -345,20 +330,6 @@ fn resolve_group_slots(group: ProbeGroup) -> Result<Vec<LedSlot>, ProbeError> {
         ProbeGroup::Row4 => collect_row_slots(4),
         ProbeGroup::Row5 => collect_row_slots(5),
         ProbeGroup::Row6 => collect_row_slots(6),
-        ProbeGroup::Inferred => {
-            let mut raw: Vec<u8> = keymap::all_slots()
-                .iter()
-                .filter(|info| {
-                    usize::from(info.slot) < LED_SLOTS
-                        && info.led_status == VerificationStatus::Inferred
-                })
-                .map(|info| info.slot)
-                .collect();
-            raw.sort_unstable();
-            raw.into_iter()
-                .map(|s| LedSlot::new(s).map_err(ProbeError::from))
-                .collect()
-        }
         ProbeGroup::All => {
             let mut raw: Vec<u8> = keymap::all_slots()
                 .iter()
@@ -373,26 +344,14 @@ fn resolve_group_slots(group: ProbeGroup) -> Result<Vec<LedSlot>, ProbeError> {
     }
 }
 
-fn chunk_slots_into_batches(
-    slots: &[LedSlot],
-    batch_size: usize,
-    only_inferred: bool,
-) -> Vec<ProbeBatch> {
+fn chunk_slots_into_batches(slots: &[LedSlot], batch_size: usize) -> Vec<ProbeBatch> {
     let mut deduped = Vec::with_capacity(slots.len());
     let mut seen = BTreeSet::new();
 
     for &slot in slots {
-        if !seen.insert(slot) {
-            continue;
+        if seen.insert(slot) {
+            deduped.push(slot);
         }
-        if only_inferred {
-            let is_inferred = keymap::led_slot_info(slot)
-                .is_some_and(|info| info.led_status == VerificationStatus::Inferred);
-            if !is_inferred {
-                continue;
-            }
-        }
-        deduped.push(slot);
     }
 
     if deduped.is_empty() {
@@ -407,26 +366,16 @@ fn chunk_slots_into_batches(
         let mut entries = Vec::with_capacity(chunk.len());
         for (color_idx, &slot) in chunk.iter().enumerate() {
             let (color_name, color) = PROBE_PALETTE[color_idx];
-            let (label, row, col, status, note) = keymap::led_slot_info(slot).map_or_else(
+            let (label, row, col) = keymap::led_slot_info(slot).map_or_else(
                 || {
                     let s = usize::from(slot.get());
                     (
                         keymap::led_slot_label(slot),
                         (s / MATRIX_COLS) as u8,
                         (s % MATRIX_COLS) as u8,
-                        None,
-                        "Unmapped LED matrix slot".to_owned(),
                     )
                 },
-                |info| {
-                    (
-                        info.name.to_owned(),
-                        info.row,
-                        info.col,
-                        Some(info.led_status),
-                        info.led_note.to_owned(),
-                    )
-                },
+                |info| (info.name.to_owned(), info.row, info.col),
             );
             entries.push(ProbeEntry {
                 slot,
@@ -435,8 +384,6 @@ fn chunk_slots_into_batches(
                 col,
                 color_name,
                 color,
-                status,
-                note,
             });
         }
         batches.push(ProbeBatch {
@@ -449,15 +396,14 @@ fn chunk_slots_into_batches(
     batches
 }
 
-/// Build 6-color probe batches for a curated [`ProbeGroup`].
+/// Build 6-color LED Tester batches for a physical [`ProbeGroup`].
 pub fn build_probe_batches(
     group: ProbeGroup,
     batch_size: usize,
-    only_inferred: bool,
 ) -> Result<Vec<ProbeBatch>, ProbeError> {
     validate_batch_size(batch_size)?;
     let slots = resolve_group_slots(group)?;
-    Ok(chunk_slots_into_batches(&slots, batch_size, only_inferred))
+    Ok(chunk_slots_into_batches(&slots, batch_size))
 }
 
 /// Build 6-color probe batches for an explicit list of LED slots.
@@ -471,7 +417,7 @@ pub fn build_probe_batches_for_slots(
             "At least one slot must be specified".to_owned(),
         ));
     }
-    Ok(chunk_slots_into_batches(slots, batch_size, false))
+    Ok(chunk_slots_into_batches(slots, batch_size))
 }
 
 /// Build a validated 1152-byte lighting table lighting only `batch` in `UserDefine` mode.
@@ -859,52 +805,37 @@ mod tests {
     }
 
     #[test]
-    fn probe_groups_match_keymap_and_filter_inferred() {
+    fn probe_groups_match_twelve_physical_clusters() {
+        assert_eq!(ProbeGroup::ALL.len(), 12);
         for group in ProbeGroup::ALL {
             assert_eq!(ProbeGroup::parse(group.name()).unwrap(), group);
         }
         assert!(ProbeGroup::parse("nonexistent").is_err());
+        assert!(ProbeGroup::parse("uncertain").is_err());
+        assert!(ProbeGroup::parse("inferred").is_err());
 
-        let batches = build_probe_batches(ProbeGroup::Uncertain, 6, false).unwrap();
-        assert_eq!(batches.len(), 0);
-
-        let numpad = build_probe_batches(ProbeGroup::Numpad, 6, false).unwrap();
+        let numpad = build_probe_batches(ProbeGroup::Numpad, 6).unwrap();
         assert_eq!(numpad.len(), 3);
         assert_eq!(numpad[0].entries.len(), 6);
         assert_eq!(numpad[1].entries.len(), 6);
         assert_eq!(numpad[2].entries.len(), 5);
 
-        // Row 2 is 100% LED-verified, so only_inferred yields 0 batches.
-        let row2_all = build_probe_batches(ProbeGroup::Row2, 6, false).unwrap();
-        let row2_inf = build_probe_batches(ProbeGroup::Row2, 6, true).unwrap();
-        assert_eq!(row2_all.len(), 3);
-        assert_eq!(row2_inf.len(), 0);
+        let row2 = build_probe_batches(ProbeGroup::Row2, 6).unwrap();
+        assert_eq!(row2.len(), 3);
 
-        // Row 5 (including LEFT = 99) is now 100% LED-verified, so only_inferred yields 0 batches.
-        let row5_all = build_probe_batches(ProbeGroup::Row5, 6, false).unwrap();
-        let row5_inf = build_probe_batches(ProbeGroup::Row5, 6, true).unwrap();
+        let row5 = build_probe_batches(ProbeGroup::Row5, 6).unwrap();
         assert!(
-            row5_all
-                .iter()
+            row5.iter()
                 .flat_map(|b| b.entries.iter().map(|e| e.label.as_str()))
                 .any(|label| label == "LEFT")
         );
-        assert_eq!(row5_inf.len(), 0);
 
-        // All 114 / 114 mapped LED slots are hardware-verified (0 Inferred).
-        let all_led_count: usize = build_probe_batches(ProbeGroup::All, 6, false)
-            .unwrap()
-            .iter()
-            .map(|b| b.entries.len())
-            .sum();
-        let inf_led_count: usize = build_probe_batches(ProbeGroup::Inferred, 6, false)
+        let all_led_count: usize = build_probe_batches(ProbeGroup::All, 6)
             .unwrap()
             .iter()
             .map(|b| b.entries.len())
             .sum();
         assert_eq!(all_led_count, 114);
-        assert_eq!(inf_led_count, 0);
-        assert_eq!(all_led_count - inf_led_count, keymap::led_verified_count());
-        assert_eq!(keymap::led_verified_count(), 114);
+        assert_eq!(keymap::all_slots().len(), 114);
     }
 }

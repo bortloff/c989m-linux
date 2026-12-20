@@ -1,4 +1,4 @@
-//! LED Tester view: 6-color per-key RGB hardware tester with automatic recovery backup.
+//! LED Tester view: 12-group, 6-color per-key RGB hardware tester with automatic `0x12` recovery backup.
 
 use std::path::Path;
 
@@ -16,21 +16,8 @@ use crate::widgets::chrome::{
 };
 use crate::widgets::keyboard_canvas::{CanvasMode, show_keyboard_canvas};
 
-/// Physical key groups offered in the LED Hardware Tester dropdown.
-const TEST_GROUPS: [ProbeGroup; 12] = [
-    ProbeGroup::Macros,
-    ProbeGroup::Nav,
-    ProbeGroup::Numpad,
-    ProbeGroup::Bottom,
-    ProbeGroup::Row0,
-    ProbeGroup::Row1,
-    ProbeGroup::Row2,
-    ProbeGroup::Row3,
-    ProbeGroup::Row4,
-    ProbeGroup::Row5,
-    ProbeGroup::Row6,
-    ProbeGroup::All,
-];
+/// All 12 physical key groups offered in the 6-Color LED Hardware Tester selector.
+const TEST_GROUPS: [ProbeGroup; 12] = ProbeGroup::ALL;
 
 /// Render the 6-color LED Hardware Tester view.
 pub fn show(ui: &mut egui::Ui, state: &AppState) -> Vec<UiAction> {
@@ -39,7 +26,8 @@ pub fn show(ui: &mut egui::Ui, state: &AppState) -> Vec<UiAction> {
     actions.extend(show_keyboard_canvas(ui, state, CanvasMode::Probe));
     ui.add_space(10.0);
 
-    let batches = probe::build_probe_batches(state.probe_group, 6, false).unwrap_or_default();
+    let batches = probe::build_probe_batches(state.probe_group, 6).unwrap_or_default();
+    let total_group_leds: usize = batches.iter().map(|b| b.entries.len()).sum();
     let clamped_idx = if batches.is_empty() {
         0
     } else {
@@ -68,6 +56,7 @@ pub fn show(ui: &mut egui::Ui, state: &AppState) -> Vec<UiAction> {
                                 state,
                                 clamped_idx,
                                 batches.len(),
+                                total_group_leds,
                                 active_batch.is_some(),
                                 &mut actions,
                             );
@@ -88,6 +77,7 @@ pub fn show(ui: &mut egui::Ui, state: &AppState) -> Vec<UiAction> {
                     state,
                     clamped_idx,
                     batches.len(),
+                    total_group_leds,
                     active_batch.is_some(),
                     &mut actions,
                 );
@@ -99,24 +89,33 @@ pub fn show(ui: &mut egui::Ui, state: &AppState) -> Vec<UiAction> {
     actions
 }
 
+#[allow(clippy::too_many_arguments)]
 fn show_tester_controls_card(
     ui: &mut egui::Ui,
     state: &AppState,
     batch_idx: usize,
     total_batches: usize,
+    total_group_leds: usize,
     has_batch: bool,
     actions: &mut Vec<UiAction>,
 ) {
     section_card(
         ui,
-        "LED Hardware Tester",
-        Some("6-color per-key RGB test"),
+        "6-Color LED Hardware Tester",
+        Some("12 physical key groups · auto-backup"),
         |ui| {
-            show_group_and_pager_controls(ui, state, batch_idx, total_batches, actions);
+            show_group_and_pager_controls(
+                ui,
+                state,
+                batch_idx,
+                total_batches,
+                total_group_leds,
+                actions,
+            );
             ui.add_space(4.0);
             if let Some(bri) = step_bar(
                 ui,
-                "Probe Brightness",
+                "Test Brightness",
                 state.probe_brightness.get().max(1),
                 1,
                 Brightness::MAX,
@@ -128,20 +127,37 @@ fn show_tester_controls_card(
             }
             ui.add_space(4.0);
             show_probe_action_buttons(ui, state, has_batch, actions);
-            if state.connection == ConnectionMode::Demo {
-                ui.add_space(2.0);
-                ui.label(
-                    RichText::new(
-                        "Demo simulation only — connect Live Hardware to light physical LEDs",
-                    )
-                    .font(theme::font_regular(11.0))
-                    .color(theme::ACCENT_CYAN),
-                );
-            }
+            show_connection_mode_note(ui, state.connection);
             ui.add_space(4.0);
             show_recovery_backup_status(ui, state);
         },
     );
+}
+
+fn show_connection_mode_note(ui: &mut egui::Ui, mode: ConnectionMode) {
+    let note = match mode {
+        ConnectionMode::Demo => Some((
+            "Demo simulation only — connect Live Hardware to light physical LEDs",
+            theme::ACCENT_CYAN,
+        )),
+        ConnectionMode::BootRomRecovery => Some((
+            "BootROM recovery mode (0c45:7040) active — recover firmware in System before testing LEDs",
+            theme::STATUS_WARN,
+        )),
+        ConnectionMode::Disconnected => Some((
+            "Keyboard disconnected — reconnect hardware or switch to Demo Mode to preview batches",
+            theme::TEXT_MUTED,
+        )),
+        ConnectionMode::Live | ConnectionMode::Connecting => None,
+    };
+    if let Some((text, color)) = note {
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new(text)
+                .font(theme::font_regular(11.0))
+                .color(color),
+        );
+    }
 }
 
 fn show_group_and_pager_controls(
@@ -149,11 +165,12 @@ fn show_group_and_pager_controls(
     state: &AppState,
     batch_idx: usize,
     total_batches: usize,
+    total_group_leds: usize,
     actions: &mut Vec<UiAction>,
 ) {
     ui.horizontal_wrapped(|ui| {
         ui.label(
-            RichText::new("Slot Group:")
+            RichText::new("Key Group:")
                 .font(theme::font_semibold(12.5))
                 .color(theme::TEXT_SECONDARY),
         );
@@ -173,6 +190,12 @@ fn show_group_and_pager_controls(
                     }
                 }
             });
+        status_badge(
+            ui,
+            &format!("{total_group_leds} LEDs"),
+            BadgeTone::Neutral,
+            false,
+        );
     });
 
     ui.label(
@@ -182,9 +205,10 @@ fn show_group_and_pager_controls(
     );
     ui.add_space(4.0);
 
-    ui.horizontal(|ui| {
-        let can_prev = total_batches > 1 && batch_idx > 0;
-        let can_next = total_batches > 1 && batch_idx + 1 < total_batches;
+    ui.horizontal_wrapped(|ui| {
+        let can_step = !state.is_firmware_running();
+        let can_prev = can_step && total_batches > 1 && batch_idx > 0;
+        let can_next = can_step && total_batches > 1 && batch_idx + 1 < total_batches;
         if pill_button(ui, "Prev", PillStyle::Secondary, false, can_prev).clicked() {
             actions.push(UiAction::SelectProbeBatch(batch_idx.saturating_sub(1)));
         }
@@ -212,7 +236,7 @@ fn show_probe_action_buttons(
     has_batch: bool,
     actions: &mut Vec<UiAction>,
 ) {
-    let can_operate = !state.is_busy() && state.is_connected();
+    let can_operate = !state.is_busy() && !state.is_firmware_running() && state.is_connected();
     let has_matching_backup =
         state.probe_active_backup.is_some() && state.probe_backup_mode == Some(state.connection);
     ui.horizontal_wrapped(|ui| {
@@ -258,7 +282,7 @@ fn show_recovery_backup_status(ui: &mut egui::Ui, state: &AppState) {
         if let Some(backup) = &state.probe_active_backup
             && state.probe_backup_mode == Some(state.connection)
         {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 status_badge(ui, "Recovery Backup Active", BadgeTone::Ok, false);
             });
             ui.add_space(4.0);
@@ -270,7 +294,7 @@ fn show_recovery_backup_status(ui: &mut egui::Ui, state: &AppState) {
         } else {
             let default_path = AppState::probe_backup_path_for(state.connection)
                 .unwrap_or_else(probe::default_backup_path);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 status_badge(ui, "Auto-Backup Armed", BadgeTone::Cyan, false);
             });
             ui.add_space(4.0);
@@ -320,7 +344,7 @@ fn show_batch_legend_card(ui: &mut egui::Ui, batch: Option<&ProbeBatch>) {
                 );
                 ui.label(
                     RichText::new(
-                        "Choose a key group (e.g., Numpad, Macros & Edit, Nav & Arrows) to run a 6-color LED hardware test.",
+                        "Choose a physical key group (e.g., Numpad, Macros & Edit, Nav & Arrows) to run a 6-color LED hardware test.",
                     )
                     .font(theme::font_regular(12.0))
                     .color(theme::TEXT_SECONDARY),
@@ -331,10 +355,10 @@ fn show_batch_legend_card(ui: &mut egui::Ui, batch: Option<&ProbeBatch>) {
 
         Grid::new("probe_batch_legend_table")
             .num_columns(5)
-            .spacing([10.0, 6.0])
+            .spacing([12.0, 6.0])
             .striped(true)
             .show(ui, |ui| {
-                for heading in ["#", "Color", "Slot", "Key", "Pos"] {
+                for heading in ["#", "Color", "LED Slot", "Key", "Matrix"] {
                     ui.label(
                         RichText::new(heading)
                             .font(theme::font_semibold(11.0))
@@ -348,12 +372,25 @@ fn show_batch_legend_card(ui: &mut egui::Ui, batch: Option<&ProbeBatch>) {
                     ui.end_row();
                 }
             });
+
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(
+                "Compare physical switch LEDs against the 6-color palette above to check red, green, and blue channels across all 114 keys.",
+            )
+            .font(theme::font_regular(11.0))
+            .color(theme::TEXT_MUTED),
+        );
     });
 }
 
 fn show_batch_legend_row(ui: &mut egui::Ui, idx: usize, entry: &c989m_core::ProbeEntry) {
     let swatch_color = theme::rgb_to_color32(entry.color);
-    let (badge_rect, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
+    let hex_code = format!(
+        "#{:02X}{:02X}{:02X}",
+        entry.color.r, entry.color.g, entry.color.b
+    );
+    let (badge_rect, badge_resp) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
     ui.painter().rect(
         badge_rect,
         CornerRadius::same(10),
@@ -368,12 +405,14 @@ fn show_batch_legend_row(ui: &mut egui::Ui, idx: usize, entry: &c989m_core::Prob
         theme::font_semibold(11.0),
         theme::contrast_text_for(swatch_color),
     );
+    let _ = badge_resp.on_hover_text(&hex_code);
 
     ui.label(
         RichText::new(entry.color_name)
             .font(theme::font_semibold(11.5))
             .color(theme::TEXT_PRIMARY),
-    );
+    )
+    .on_hover_text(&hex_code);
 
     ui.label(
         RichText::new(format!("{}", entry.slot.get()))
@@ -381,7 +420,7 @@ fn show_batch_legend_row(ui: &mut egui::Ui, idx: usize, entry: &c989m_core::Prob
             .color(theme::TEXT_SECONDARY),
     )
     .on_hover_text(format!(
-        "slot {} (r{}, c{})",
+        "LED slot {} (row {}, col {})",
         entry.slot.get(),
         entry.row,
         entry.col
@@ -402,23 +441,29 @@ fn show_batch_legend_row(ui: &mut egui::Ui, idx: usize, entry: &c989m_core::Prob
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
 
     #[test]
-    fn test_groups_cover_non_empty_physical_clusters() {
-        assert!(!TEST_GROUPS.contains(&ProbeGroup::Uncertain));
-        assert!(!TEST_GROUPS.contains(&ProbeGroup::Inferred));
-        assert!(TEST_GROUPS.contains(&ProbeGroup::Numpad));
-        assert!(TEST_GROUPS.contains(&ProbeGroup::Macros));
-        assert!(TEST_GROUPS.contains(&ProbeGroup::All));
+    fn test_groups_cover_all_twelve_physical_clusters() {
+        assert_eq!(TEST_GROUPS, ProbeGroup::ALL);
         assert_eq!(TEST_GROUPS.len(), 12);
+        assert!(TEST_GROUPS.contains(&ProbeGroup::Macros));
+        assert!(TEST_GROUPS.contains(&ProbeGroup::Nav));
+        assert!(TEST_GROUPS.contains(&ProbeGroup::Numpad));
+        assert!(TEST_GROUPS.contains(&ProbeGroup::Bottom));
+        assert!(TEST_GROUPS.contains(&ProbeGroup::All));
 
         for group in TEST_GROUPS {
-            let batches = probe::build_probe_batches(group, 6, false).unwrap();
+            let batches = probe::build_probe_batches(group, 6).unwrap();
             assert!(
                 !batches.is_empty(),
                 "LED tester group {group:?} must have at least 1 batch"
             );
+            for batch in &batches {
+                assert!((1..=6).contains(&batch.entries.len()));
+            }
         }
     }
 
@@ -435,5 +480,48 @@ mod tests {
             shorten_home_path(Path::new("/tmp/probe-restore.bin")),
             "/tmp/probe-restore.bin"
         );
+    }
+
+    #[test]
+    fn probe_view_renders_headlessly_across_all_twelve_groups_and_modes() {
+        let ctx = egui::Context::default();
+        crate::theme::apply_theme(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..egui::RawInput::default()
+        };
+
+        let mut state = AppState::new_demo();
+        for group in TEST_GROUPS {
+            state.probe_group = group;
+            state.probe_batch_index = usize::MAX; // exercises clamping
+            let _ = ctx.run(input.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let actions = show(ui, &state);
+                    assert_eq!(actions.len(), 0);
+                });
+            });
+        }
+
+        state.probe_group = ProbeGroup::Numpad;
+        state.probe_batch_index = 0;
+        state.probe_active_backup = Some(PathBuf::from("/tmp/probe-restore-0x12.bin"));
+        state.probe_backup_mode = Some(ConnectionMode::Live);
+        for mode in [
+            ConnectionMode::Live,
+            ConnectionMode::BootRomRecovery,
+            ConnectionMode::Disconnected,
+        ] {
+            state.connection = mode;
+            let _ = ctx.run(input.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let actions = show(ui, &state);
+                    assert_eq!(actions.len(), 0);
+                });
+            });
+        }
     }
 }

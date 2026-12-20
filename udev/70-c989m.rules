@@ -1,2 +1,6 @@
+# Cloud Nine C989M (ErgoFS) — Non-root hidraw access on USB interface if00
+# Proven on a single retail C989M unit (runtime 0c45:8006 v1.82.0.0 + cold-boot SONiX
+# SN32F248B Mask-ROM ISP recovery 0c45:7040) — Works On My Machine / YMMV.
 SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0c45", ATTRS{idProduct}=="8006", ENV{C989M_HIDRAW}="1"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0c45", ATTRS{idProduct}=="7040", ENV{C989M_HIDRAW}="1"
 SUBSYSTEM=="hidraw", ENV{C989M_HIDRAW}=="1", ATTRS{bInterfaceNumber}=="00", TAG+="uaccess"

@@ -1,8 +1,16 @@
 //! Atomic 5-table `.bin` backup writer, discovery, pre-flight validation, and diff-only restore.
+//!
+//! Also provides the durable `fsync` pre-flash snapshot writer (`SR-9`) and XDG
+//! `${XDG_STATE_HOME:-~/.local/state}/c989m/fw-backups/<YYYYMMDD-HHMMSS>/` helpers used to
+//! locate the newest valid snapshot for `0c45:7040` BootROM recovery.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::ffi::OsStr;
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use thiserror::Error;
 
@@ -113,6 +121,266 @@ impl RestoreReport {
             .map(|o| o.table)
             .collect()
     }
+}
+
+/// Validate all 5 runtime tables (`SR-3`) and durably persist them to `dir` with per-file and
+/// directory `fsync` (`File::sync_all`) before any firmware ISP trigger is sent (`SR-9`).
+///
+/// Sequence: validate all 5 tables (zero disk writes on failure) → create `dir` and `fsync` its
+/// parent so the new directory entry is durable → for each table write a sibling temp file,
+/// `sync_all()` it, and atomically `rename` it into place → `sync_all()` `dir` so all 5 renames are
+/// durable → read every file back and compare byte-for-byte.
+pub fn write_atomic_fw_backup(
+    tables: &DeviceTables,
+    dir: impl AsRef<Path>,
+) -> Result<Vec<PathBuf>, BackupError> {
+    for id in TableId::ALL {
+        validation::ensure_valid(id, tables.table(id))?;
+    }
+
+    let dest = dir.as_ref();
+    if dest.exists() && !dest.is_dir() {
+        return Err(BackupError::InvalidSource(format!(
+            "Firmware backup destination is not a directory: {}",
+            dest.display()
+        )));
+    }
+    fs::create_dir_all(dest)?;
+    if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+        sync_dir(parent)?;
+    }
+
+    let mut paths = Vec::with_capacity(TableId::ALL.len());
+    for id in TableId::ALL {
+        let path = dest.join(id.filename());
+        write_temp_sync_rename(&path, tables.table(id))?;
+        paths.push(path);
+    }
+    sync_dir(dest)?;
+
+    for (id, path) in TableId::ALL.into_iter().zip(&paths) {
+        if fs::read(path)?.as_slice() != tables.table(id) {
+            return Err(BackupError::ValidationFailed(format!(
+                "read-back mismatch after fsync for {} ({})",
+                id,
+                path.display()
+            )));
+        }
+    }
+
+    Ok(paths)
+}
+
+static FSYNC_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// `fsync` a directory so renames/creations inside it are durable (no-op on non-Unix targets).
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        fs::File::open(dir)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
+    Ok(())
+}
+
+/// Write `data` to a unique sibling temp file, `sync_all()` it, then atomically rename onto `path`.
+fn write_temp_sync_rename(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or("backup.bin");
+    let pid = std::process::id();
+
+    let (tmp_path, mut tmp_file) = loop {
+        let seq = FSYNC_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{file_name}.{pid}.{seq}.fsync.tmp"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => break (candidate, file),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+    };
+
+    // fsync the temp file descriptor BEFORE rename so the payload is on disk first.
+    let write_res = tmp_file.write_all(data).and_then(|()| tmp_file.sync_all());
+    drop(tmp_file);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Durably and atomically write `data` to `path`.
+///
+/// Writes a sibling temp file, `fsync`s its descriptor, atomically renames it over `path`, then
+/// `fsync`s the parent directory (Unix) so both the payload and the directory entry survive a
+/// power loss. Creates missing parent directories.
+pub fn atomic_write_fsync(path: impl AsRef<Path>, data: &[u8]) -> std::io::Result<()> {
+    let path = path.as_ref();
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    write_temp_sync_rename(path, data)?;
+    sync_dir(parent)
+}
+
+/// Subdirectory (under the XDG state dir) holding pre-flash firmware backups.
+pub const FW_BACKUPS_SUBDIR: &str = "c989m/fw-backups";
+
+/// Resolve the firmware backups root from explicit `XDG_STATE_HOME` / home inputs (pure, testable).
+///
+/// Per the XDG Base Directory spec, a relative or empty `XDG_STATE_HOME` is ignored and the
+/// default `$HOME/.local/state` is used instead.
+pub fn resolve_fw_backups_root(
+    xdg_state_home: Option<&OsStr>,
+    home: Option<&Path>,
+) -> Option<PathBuf> {
+    let state_root = xdg_state_home
+        .map(Path::new)
+        .filter(|p| p.is_absolute())
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            home.filter(|h| !h.as_os_str().is_empty())
+                .map(|h| h.join(".local").join("state"))
+        })?;
+    Some(state_root.join(FW_BACKUPS_SUBDIR))
+}
+
+/// Default `${XDG_STATE_HOME:-~/.local/state}/c989m/fw-backups/` root (`None` if `$HOME` is unknown).
+pub fn default_fw_backups_root() -> Option<PathBuf> {
+    let xdg = std::env::var_os("XDG_STATE_HOME");
+    let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
+    resolve_fw_backups_root(xdg.as_deref(), home.as_deref())
+}
+
+/// Convert days since `1970-01-01` to a proleptic Gregorian UTC `(year, month, day)`.
+fn civil_from_days(days: u64) -> (u64, u64, u64) {
+    // Howard Hinnant's `civil_from_days`, specialised to non-negative day counts.
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = z % 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + u64::from(month <= 2);
+    (year, month, day)
+}
+
+/// Format Unix seconds as a UTC `YYYYMMDD-HHMMSS` firmware backup directory name.
+pub fn fw_backup_dir_name(unix_secs: u64) -> String {
+    let (year, month, day) = civil_from_days(unix_secs / 86_400);
+    let rem = unix_secs % 86_400;
+    format!(
+        "{year:04}{month:02}{day:02}-{:02}{:02}{:02}",
+        rem / 3_600,
+        (rem % 3_600) / 60,
+        rem % 60
+    )
+}
+
+/// Parse `YYYYMMDD-HHMMSS` or `YYYYMMDD-HHMMSS-N` into a sortable `(date, time, suffix)` key.
+fn parse_fw_backup_dir_name(name: &str) -> Option<(u32, u32, u32)> {
+    let bytes = name.as_bytes();
+    if bytes.len() < 15 || bytes[8] != b'-' {
+        return None;
+    }
+    let all_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let date = name.get(0..8).filter(|s| all_digits(s))?;
+    let time = name.get(9..15).filter(|s| all_digits(s))?;
+    let suffix = match name.get(15..)? {
+        "" => 0,
+        rest => {
+            let n = rest.strip_prefix('-').filter(|s| all_digits(s))?;
+            n.parse::<u32>().ok().filter(|&v| v > 0)?
+        }
+    };
+    Some((date.parse().ok()?, time.parse().ok()?, suffix))
+}
+
+/// Build a fresh, not-yet-existing `<root>/<YYYYMMDD-HHMMSS>[-N]` snapshot path (read-only check;
+/// performs zero disk writes so it is safe for `--dry-run` planning).
+pub fn new_fw_backup_dir_in(root: &Path, unix_secs: u64) -> PathBuf {
+    let base = fw_backup_dir_name(unix_secs);
+    let first = root.join(&base);
+    if !first.exists() {
+        return first;
+    }
+    let mut n: u32 = 1;
+    loop {
+        let candidate = root.join(format!("{base}-{n}"));
+        if !candidate.exists() || n == u32::MAX {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+/// New timestamped snapshot path under [`default_fw_backups_root`] using the current UTC time.
+pub fn new_fw_backup_dir() -> Option<PathBuf> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    default_fw_backups_root().map(|root| new_fw_backup_dir_in(&root, now))
+}
+
+/// `true` if `dir` holds all 5 canonical `.bin` tables and every one passes strict validation.
+pub fn is_complete_fw_backup_dir(dir: &Path) -> bool {
+    dir.is_dir()
+        && TableId::ALL.into_iter().all(|id| {
+            let path = dir.join(id.filename());
+            path.is_file()
+                && fs::read(&path).is_ok_and(|raw| validation::validate_table(id, &raw).valid)
+        })
+}
+
+/// List complete, fully-valid 5-table snapshots under `root`, newest first.
+///
+/// Only real directories (not symlinks) named `YYYYMMDD-HHMMSS[-N]` are considered.
+pub fn list_fw_backup_dirs_in(root: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut found: Vec<((u32, u32, u32), PathBuf)> = entries
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| {
+            let key = e.file_name().to_str().and_then(parse_fw_backup_dir_name)?;
+            Some((key, e.path()))
+        })
+        .filter(|(_, path)| is_complete_fw_backup_dir(path))
+        .collect();
+    found.sort_by_key(|(key, _)| std::cmp::Reverse(*key));
+    found.into_iter().map(|(_, path)| path).collect()
+}
+
+/// Newest complete, fully-valid 5-table snapshot under `root`.
+pub fn latest_fw_backup_dir_in(root: &Path) -> Option<PathBuf> {
+    list_fw_backup_dirs_in(root).into_iter().next()
+}
+
+/// Newest valid pre-flash snapshot under [`default_fw_backups_root`] (for `0c45:7040` recovery).
+pub fn latest_fw_backup_dir() -> Option<PathBuf> {
+    default_fw_backups_root().and_then(|root| latest_fw_backup_dir_in(&root))
 }
 
 /// Atomically write all 5 `.bin` backup files from a [`DeviceTables`] snapshot to `dir`.
@@ -580,5 +848,229 @@ mod tests {
             vec![TableId::Top, TableId::Lighting, TableId::Wheel, TableId::Fn]
         );
         assert_eq!(plan.skipped_tables(), vec![TableId::Settings]);
+    }
+
+    fn customized_tables() -> DeviceTables {
+        let mut tables = DeviceTables::demo_baseline();
+        // Distinct per-key RGB on W so the snapshot differs from the factory baseline.
+        let lighting = tables.table_mut(TableId::Lighting);
+        lighting[512 + 39 * 4..512 + 39 * 4 + 4].copy_from_slice(&[0x80, 0x12, 0x34, 0x56]);
+        tables
+    }
+
+    fn dir_entry_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn fw_backup_writes_five_validated_tables_with_no_temp_leftovers() {
+        let root = temp_dir("fw-write");
+        let dest = root.join("fw-backups").join("20261220-105507");
+        let tables = customized_tables();
+
+        let paths = write_atomic_fw_backup(&tables, &dest).unwrap();
+        assert_eq!(paths.len(), 5);
+        let mut expected: Vec<String> = TableId::ALL
+            .iter()
+            .map(|id| id.filename().to_owned())
+            .collect();
+        expected.sort();
+        assert_eq!(dir_entry_names(&dest), expected, "no .tmp files may remain");
+        for (id, path) in TableId::ALL.into_iter().zip(&paths) {
+            assert_eq!(fs::read(path).unwrap().as_slice(), tables.table(id));
+        }
+
+        // Snapshot round-trips through strict restore validation and discovery helpers.
+        let staged = validate_backup_source(&dest, None).unwrap();
+        assert_eq!(staged.len(), 5);
+        assert!(staged.iter().all(|s| s.validation.valid));
+        assert!(is_complete_fw_backup_dir(&dest));
+
+        // Re-writing the same snapshot directory atomically replaces files in place.
+        let again = write_atomic_fw_backup(&DeviceTables::demo_baseline(), &dest).unwrap();
+        assert_eq!(again, paths);
+        assert_eq!(dir_entry_names(&dest), expected);
+        assert_eq!(
+            fs::read(dest.join(TableId::Lighting.filename()))
+                .unwrap()
+                .as_slice(),
+            DeviceTables::demo_baseline().table(TableId::Lighting)
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fw_backup_rejects_invalid_table_before_any_disk_write() {
+        let root = temp_dir("fw-invalid");
+        let dest = root.join("snapshot");
+        let mut tables = DeviceTables::demo_baseline();
+        let fn_table = tables.table_mut(TableId::Fn);
+        fn_table[638] = 0x00;
+        fn_table[639] = 0x00;
+
+        let err = write_atomic_fw_backup(&tables, &dest).unwrap_err();
+        assert!(matches!(err, BackupError::Validation(_)), "{err:?}");
+        assert!(!dest.exists(), "SR-3 failure must create zero files/dirs");
+
+        // A regular file at the destination path is refused.
+        let file_dest = root.join("not-a-dir");
+        fs::write(&file_dest, b"x").unwrap();
+        assert!(matches!(
+            write_atomic_fw_backup(&DeviceTables::demo_baseline(), &file_dest),
+            Err(BackupError::InvalidSource(_))
+        ));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn atomic_write_fsync_creates_parents_and_replaces_atomically() {
+        let root = temp_dir("fsync-write");
+        let target = root.join("a").join("b").join("file.bin");
+        atomic_write_fsync(&target, b"first").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"first");
+        atomic_write_fsync(&target, b"second payload").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"second payload");
+        assert_eq!(dir_entry_names(target.parent().unwrap()), vec!["file.bin"]);
+
+        // Writing onto an existing directory fails and leaves no temp file behind.
+        let dir_target = root.join("a").join("b");
+        assert!(atomic_write_fsync(&dir_target, b"x").is_err());
+        assert_eq!(dir_entry_names(&root.join("a")), vec!["b"]);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fw_backup_dir_names_are_utc_yyyymmdd_hhmmss() {
+        assert_eq!(fw_backup_dir_name(0), "19700101-000000");
+        assert_eq!(fw_backup_dir_name(951_782_400), "20000229-000000");
+        assert_eq!(fw_backup_dir_name(1_797_764_107), "20261220-105507");
+        assert_eq!(fw_backup_dir_name(4_102_444_799), "20991231-235959");
+        assert_eq!(fw_backup_dir_name(4_107_542_400), "21000301-000000");
+
+        assert_eq!(
+            parse_fw_backup_dir_name("20261220-105507"),
+            Some((20_261_220, 105_507, 0))
+        );
+        assert_eq!(
+            parse_fw_backup_dir_name("20261220-105507-3"),
+            Some((20_261_220, 105_507, 3))
+        );
+        for bad in [
+            "",
+            "20261220",
+            "20261220_105507",
+            "2026122a-105507",
+            "20261220-105507-",
+            "20261220-105507-0",
+            "20261220-105507x",
+            "20261220-1055071",
+            "probe-restore",
+        ] {
+            assert_eq!(parse_fw_backup_dir_name(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn fw_backups_root_follows_xdg_state_home_spec() {
+        let home = Path::new("/home/tester");
+        assert_eq!(
+            resolve_fw_backups_root(Some(OsStr::new("/var/state")), Some(home)),
+            Some(PathBuf::from("/var/state/c989m/fw-backups"))
+        );
+        // Unset, empty, or relative XDG_STATE_HOME falls back to ~/.local/state.
+        for xdg in [None, Some(""), Some("relative/state")] {
+            assert_eq!(
+                resolve_fw_backups_root(xdg.map(OsStr::new), Some(home)),
+                Some(PathBuf::from("/home/tester/.local/state/c989m/fw-backups")),
+                "{xdg:?}"
+            );
+        }
+        assert_eq!(resolve_fw_backups_root(None, None), None);
+        assert_eq!(resolve_fw_backups_root(Some(OsStr::new("rel")), None), None);
+        assert!(
+            default_fw_backups_root()
+                .is_none_or(|p| p.ends_with("c989m/fw-backups") && p.is_absolute())
+        );
+    }
+
+    #[test]
+    fn new_fw_backup_dir_is_read_only_and_avoids_collisions() {
+        let root = temp_dir("fw-new");
+        let ts = 1_797_764_107;
+        let first = new_fw_backup_dir_in(&root, ts);
+        assert_eq!(first, root.join("20261220-105507"));
+        assert!(!first.exists(), "path generation must not touch disk");
+
+        fs::create_dir_all(&first).unwrap();
+        assert_eq!(
+            new_fw_backup_dir_in(&root, ts),
+            root.join("20261220-105507-1")
+        );
+        fs::create_dir_all(root.join("20261220-105507-1")).unwrap();
+        assert_eq!(
+            new_fw_backup_dir_in(&root, ts),
+            root.join("20261220-105507-2")
+        );
+
+        assert!(new_fw_backup_dir().is_none_or(|p| {
+            p.file_name()
+                .and_then(OsStr::to_str)
+                .and_then(parse_fw_backup_dir_name)
+                .is_some()
+        }));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn latest_fw_backup_dir_picks_newest_complete_valid_snapshot() {
+        let root = temp_dir("fw-latest");
+        assert_eq!(latest_fw_backup_dir_in(&root), None);
+        assert_eq!(latest_fw_backup_dir_in(&root.join("missing")), None);
+
+        let tables = customized_tables();
+        let older = root.join("20261219-235959");
+        let newest_valid = root.join("20261220-105507-1");
+        write_atomic_fw_backup(&tables, &older).unwrap();
+        write_atomic_fw_backup(&tables, root.join("20261220-105507")).unwrap();
+        write_atomic_fw_backup(&tables, &newest_valid).unwrap();
+
+        // Newer but incomplete (missing fn table) snapshot is skipped.
+        let incomplete = root.join("20261221-000000");
+        write_atomic_fw_backup(&tables, &incomplete).unwrap();
+        fs::remove_file(incomplete.join(TableId::Fn.filename())).unwrap();
+
+        // Newer but corrupt (bad wheel tail) snapshot is skipped.
+        let corrupt = root.join("20261222-000000");
+        write_atomic_fw_backup(&tables, &corrupt).unwrap();
+        let wheel = corrupt.join(TableId::Wheel.filename());
+        let mut raw = fs::read(&wheel).unwrap();
+        raw[62] = 0;
+        fs::write(&wheel, raw).unwrap();
+
+        // Non-timestamp directories and plain files are ignored.
+        write_atomic_fw_backup(&tables, root.join("zzzz-manual")).unwrap();
+        fs::write(root.join("20991231-235959"), b"not a dir").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&older, root.join("20991231-000000")).unwrap();
+
+        assert_eq!(latest_fw_backup_dir_in(&root), Some(newest_valid.clone()));
+        assert_eq!(
+            list_fw_backup_dirs_in(&root),
+            vec![newest_valid, root.join("20261220-105507"), older.clone()]
+        );
+        assert!(!is_complete_fw_backup_dir(&incomplete));
+        assert!(!is_complete_fw_backup_dir(&corrupt));
+        assert!(is_complete_fw_backup_dir(&older));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

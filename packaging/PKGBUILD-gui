@@ -9,7 +9,7 @@
 pkgname=c989m-gui
 pkgver=0.2.0
 pkgrel=1
-pkgdesc="Native Rust + egui desktop configurator for the Cloud Nine C989M (ErgoFS) keyboard"
+pkgdesc="Native Rust + egui desktop configurator and firmware updater for the Cloud Nine C989M (ErgoFS) keyboard"
 arch=('x86_64' 'aarch64')
 url="https://github.com/sharivegas/c989m-linux"
 license=('MIT' 'OFL-1.1' 'LicenseRef-Bitstream-Vera')
@@ -58,6 +58,8 @@ prepare() {
         --exclude='rust/target' \
         --exclude='bpf/vmlinux.h' \
         --exclude='bpf/*.o' \
+        --exclude='*.exe' \
+        --exclude='*.hex' \
         --exclude='packaging/src' \
         --exclude='packaging/pkg' \
         --exclude='packaging/*.pkg.tar.*' \

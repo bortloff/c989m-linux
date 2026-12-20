@@ -1,4 +1,10 @@
 //! Physical 2D split ergonomic geometry and Lighting Zone presets for Cloud Nine C989M.
+//!
+//! Hardware provenance notice (*Works On My Machine / YMMV*): the 5-cluster split geometry
+//! (left 2x5 macro column, split main halves with a `1u` channel, nav/arrows, numpad) and the
+//! keycap-to-slot bijection were measured against a single retail Cloud Nine C989M unit
+//! (`0c45:8006`, firmware `1.82.0.0`, SONiX `SN32F248B`). Coordinates are logical `1u` units
+//! for rendering/hit-testing, not a mechanical CAD drawing; other batches may differ.
 
 use crate::codec::LedSlot;
 use crate::keymap::{LED_SLOTS, all_slots};
@@ -64,6 +70,8 @@ pub enum LightingZone {
     Arrows,
 }
 
+// Zone slot tables use the LED-probed matrix indices from `keymap.rs` (0c45:8006, fw 1.82.0.0 —
+// YMMV). Note the non-obvious numpad rows (`KP_7..KP_9 = 50..52`) and arrows (`99..102`).
 const WASD_SLOTS: [u8; 4] = [39, 56, 57, 58];
 const QWERDF_SLOTS: [u8; 6] = [38, 39, 40, 41, 58, 59];
 const DIGITS_SLOTS: [u8; 10] = [20, 21, 22, 23, 24, 25, 26, 27, 28, 29];
@@ -182,6 +190,10 @@ const fn locked_key(
 /// All 115 physical keys of the Cloud Nine C989M (ErgoFS) keyboard in logical `1u` coordinates:
 /// 114 matrix-mapped switches (exact bijection with `keymap::all_slots()`) + 1 hardware-only
 /// locked `BACKLIGHT` (`"☀"`) key with `slot: None`.
+///
+/// Split ergonomic geometry (cluster offsets, `1u` split channel, `2.75u` split spacebars,
+/// `2u` numpad `+`/`Enter`/`0`) traced from one C989M unit (`0c45:8006`, fw `1.82.0.0`) — YMMV.
+/// `BACKLIGHT` is handled internally by the firmware and has no addressable keymap/LED slot.
 const PHYSICAL_KEYS: [PhysicalKey; 115] = [
     // =========================================================================
     // Cluster 1: Left 2x5 Macro & Edit Column (x = 0.0..2.0, y = 1.25..6.25)

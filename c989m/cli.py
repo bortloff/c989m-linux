@@ -18,6 +18,11 @@ from c989m.codec import (
     parse_rgb,
     parse_wheel_func,
 )
+from c989m.firmware import (
+    bootrom_guidance_lines,
+    cmd_firmware,
+    register_subcommand as register_firmware_subcommand,
+)
 from c989m.keymap import (
     KEYMAP_SLOTS,
     LED_SLOTS,
@@ -39,11 +44,13 @@ from c989m.profile import (
     register_subcommand as register_profile_subcommand,
 )
 from c989m.protocol import (
+    MODE_BOOTROM,
     C989MDevice,
     HidrawDevice,
     TABLES,
     TableSpec,
     atomic_write_bytes,
+    discover_c989m_device,
 )
 from c989m.restore import (
     cmd_restore,
@@ -52,7 +59,24 @@ from c989m.restore import (
 )
 
 
+def _firmware_status_line(dev: C989MDevice) -> str:
+    reader = getattr(dev, "read_device_info", None)
+    if reader is None:
+        return "Firmware: unknown (transport lacks 04 05 Device Info)"
+    try:
+        info = reader()
+    except (RuntimeError, OSError) as exc:
+        return f"Firmware: unknown (04 05 read failed: {exc})"
+    line = f"Firmware: {info.bcd_version_str} (BCD 0x{info.bcd_version:04X})"
+    if info.source != "04 05":
+        line += " [USB bcdDevice fallback]"
+    elif info.usb_bcd_mismatch:
+        line += f" [USB bcdDevice 0x{info.usb_bcd_device:04X} differs]"
+    return line
+
+
 def cmd_status(dev: C989MDevice, _args: argparse.Namespace) -> int:
+    print(_firmware_status_line(dev))
     light = dev.read_table(TABLES["lighting"].read_op)
     act = light[1088:1104]
     mode_id = act[0]
@@ -258,7 +282,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("status", help="Read current lighting, Smart Wheel, and Top/Fn layer bindings")
+    sub.add_parser(
+        "status",
+        help="Read firmware version, lighting, Smart Wheel, and Top/Fn layer bindings",
+    )
 
     p_rgb = sub.add_parser("rgb", help="Set global lighting mode, color, brightness, or speed")
     p_rgb.add_argument("-m", "--mode", help="Mode name (static, breath, spectrum, user, ...) or 1..19")
@@ -303,11 +330,12 @@ def build_parser() -> argparse.ArgumentParser:
     register_keys_subcommand(sub)
     register_profile_subcommand(sub)
     register_probe_subcommand(sub)
+    register_firmware_subcommand(sub)
     return ap
 
 
 def _needs_device(args: argparse.Namespace) -> bool:
-    if args.cmd == "keys":
+    if args.cmd in ("keys", "firmware"):
         return False
     if args.cmd == "restore" and getattr(args, "validate_only", False):
         return False
@@ -328,6 +356,8 @@ def dispatch(args: argparse.Namespace, dev: C989MDevice | None) -> int:
         return cmd_profile(dev, args)
     if args.cmd == "probe":
         return cmd_probe(dev, args)
+    if args.cmd == "firmware":
+        return cmd_firmware(dev, args)
 
     if dev is None:
         raise RuntimeError(f"Device connection is required for '{args.cmd}'")
@@ -348,10 +378,16 @@ def run_cli(argv: Sequence[str] | None = None, *, device: C989MDevice | None = N
     args = parser.parse_args(argv)
 
     if not _needs_device(args):
-        return dispatch(args, None)
+        return dispatch(args, device if args.cmd == "firmware" else None)
 
     if device is not None:
         return dispatch(args, device)
+
+    if args.cmd == "status" and args.device is None:
+        found = discover_c989m_device()
+        if found.mode == MODE_BOOTROM:
+            print("\n".join(bootrom_guidance_lines()))
+            return 0
 
     with HidrawDevice.open(args.device, force_device=args.force_device) as dev:
         return dispatch(args, dev)

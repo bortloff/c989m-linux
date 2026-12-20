@@ -1,11 +1,13 @@
 # c989m-linux
 
-Native Linux configurator, CLI, kernel HID-BPF patch, and Hyprland integration for the **Cloud Nine C989M (ErgoFS)** split ergonomic mechanical keyboard (`SONiX 0c45:8006`, firmware `1.82.0.0`).
+Native Linux configurator, CLI, SONiX `SN32F248B` firmware updater, kernel HID-BPF patch, and Hyprland integration for the **Cloud Nine C989M (ErgoFS)** split ergonomic mechanical keyboard (`SONiX 0c45:8006`, firmware `1.82.0.0`, Mask-ROM recovery `0c45:7040`).
 
-`c989m-linux` replaces the Windows-only ErgoFS utility with a native Rust + `egui` desktop app (`c989m-gui`), a zero-dependency Python CLI (`c989mctl`), non-root `udev` + `HID-BPF` (`F13`–`F24`) Linux plumbing, and a drop-in Hyprland 0.57.2+ Lua module.
+`c989m-linux` replaces the Windows-only ErgoFS utility and firmware upgrader with a native Rust + `egui` desktop app (`c989m-gui`), a zero-dependency Python 3.11+ CLI (`c989mctl`), non-root dual-PID `udev` + `HID-BPF` (`F13`–`F24`) Linux plumbing, and a drop-in Hyprland 0.57.2+ Lua module.
 
-- **License:** [MIT](LICENSE) *(kernel BPF descriptor patch in `bpf/` is `GPL-2.0-only` as required by the Linux BPF verifier; bundled GUI fonts are Fira Sans under `OFL-1.1` and DejaVu Sans Mono under `Bitstream Vera / DejaVu`, see [`rust/assets/fonts/LICENSES.txt`](rust/assets/fonts/LICENSES.txt))*
-- **Hardware:** Cloud Nine C989M (ErgoFS) — USB `0c45:8006`, interface `00` (79-byte Boot/Vendor Feature Report), firmware `1.82.0.0`
+- **License:** [MIT](LICENSE) *(kernel BPF descriptor patch in `bpf/` is `GPL-2.0-only` as required by the Linux BPF verifier; bundled GUI fonts are Fira Sans under `OFL-1.1` and DejaVu Sans Mono under `Bitstream Vera / DejaVu`, see [`rust/assets/fonts/LICENSES.txt`](rust/assets/fonts/LICENSES.txt) or run `c989m-gui --licenses`)*
+- **Hardware:** Cloud Nine C989M (ErgoFS) — SONiX `SN32F248B`, runtime USB `0c45:8006` + Mask-ROM BootROM ISP recovery `0c45:7040` on interface `00`, firmware `1.82.0.0`
+
+> **Single-Unit Hardware Notice (*Works On My Machine / YMMV*):** Every runtime opcode (`04 05`, `04 10`–`04 27`, `04 02`, `04 f0`), 114-key matrix & per-key LED coordinate, `0x00`-filled `64 KiB` NOR flash layout, and `SN32F248B` (`0x00000320`) Mask-ROM ISP recovery flow in this project was reverse-engineered and hardware-verified on a **single retail Cloud Nine C989M unit** (`0c45:8006`, firmware `1.82.0.0`, cold-boot Mask-ROM `0c45:7040`). Other production batches, PCB revisions, or the sibling `0c45:8009` PID have not been tested by the author — always run `./c989mctl backup` and `--dry-run` before flashing.
 
 ![Cloud Nine C989M Native Linux GUI — Lighting & Per-Key RGB Studio](docs/screenshots/lighting.png)
 
@@ -26,10 +28,10 @@ Native Linux configurator, CLI, kernel HID-BPF patch, and Hyprland integration f
    ```
 2. **Build `c989m-gui` and try it risk-free in Demo Mode** (no `udev` rule or keyboard required):
    ```bash
-   cd rust && cargo build --release -p c989m-gui && cd ..
+   cd rust && cargo build --release --locked -p c989m-gui && cd ..
    ./rust/target/release/c989m-gui --demo
    ```
-3. **Enable non-root USB access & back up your board first:**
+3. **Enable non-root USB access (`0c45:8006` runtime + `0c45:7040` BootROM recovery) & back up your board first:**
    ```bash
    sudo install -Dm644 udev/70-c989m.rules /etc/udev/rules.d/70-c989m.rules
    sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=hidraw
@@ -46,15 +48,16 @@ Native Linux configurator, CLI, kernel HID-BPF patch, and Hyprland integration f
 
 ## Why This Exists & Design Philosophy
 
-- **Small native desktop binary (~8.2 MB stripped Rust):** Built with `egui`/`eframe` over native Wayland & X11 OpenGL and D-Bus `xdg-desktop-portal` file dialogs. Zero Electron, zero GTK, zero Qt, zero WebKit.
-- **Zero background daemon:** Every keymap, lighting, per-key RGB, and Smart Wheel change is written directly to the keyboard's onboard SPI flash. Once applied, close the app and unplug/move the board anywhere.
-- **Hardware-safe 5-gate flash pipeline:** SONiX firmware performs no SPI write-bounds checks. Every write from `c989m-core` and `c989mctl` passes five guardrails:
+- **Small native desktop binary (~8.6 MiB stripped Rust):** Built with `egui`/`eframe` over native Wayland & X11 OpenGL and D-Bus `xdg-desktop-portal` file dialogs, with self-contained MIT & font license output (`c989m-gui --licenses`). Zero Electron, zero GTK, zero Qt, zero WebKit, zero OpenSSL.
+- **Zero background daemon:** Every keymap, lighting, per-key RGB, and Smart Wheel change is written directly to the keyboard's onboard SPI/NOR flash. Once applied, close the app and unplug/move the board anywhere.
+- **Hardware-safe 5-gate config flash pipeline (`SR-1`–`SR-5`):** SONiX firmware performs no flash write-bounds checks. Every table write from `c989m-core` and `c989mctl` passes five guardrails:
   1. **Strict 5-table structural validation** — verifies exact byte sizes, `0xaa 0x55` tail markers, all 20 lighting mode records, zero-padding regions, 144 `0x80` per-key LED prefixes, and Smart Wheel bounds (`0..5`) before touching USB.
-  2. **Diff-only flashing** — compares staged tables against the live device snapshot and skips unchanged tables to minimize SPI flash wear.
+  2. **Diff-only flashing** — compares staged tables against the live device snapshot and skips unchanged tables to minimize flash wear.
   3. **Exact chunk sizing** — hard-coded chunk counts per opcode (`10` / `18` / `1` / `1` / `10` × 64-byte reports).
   4. **`04 02` 16-bit checksum verification before commit** — checks the board's returned 16-bit LE byte sum and aborts **before** sending `04 f0` on any mismatch or NACK.
   5. **Optional read-back verification + `flock` serialization** — verifies written bytes by reading the table back, and coordinates exclusive HID sessions across `c989m-gui`, `c989mctl`, and Hyprland hooks via `$XDG_RUNTIME_DIR/c989mctl.lock` (falling back to `/tmp/c989mctl-<uid>.lock` when `XDG_RUNTIME_DIR` is unset; overridable via `C989M_LOCK_FILE`).
-- **100% file parity between GUI and CLI:** Declarative TOML/JSON profiles ([`examples/profile.toml`](examples/profile.toml)) and 5-file `.bin` flash backups (`top_0x10.bin` .. `fn_0x26.bin`) are completely interchangeable between `c989m-gui` and `c989mctl`.
+- **Native SONiX `SN32F248B` firmware updater & `0c45:7040` BootROM recovery (`SR-7`–`SR-11`):** Both `c989m-gui` and `c989mctl` ingest the unmodified Windows `C989_FW_Upgrade_V1.82.exe` archive (PE32 `.rsrc` PKZIP → UTF-16LE `UISettings.ini` → `0x00`-filled `64 KiB` `I32HEX`), standalone `.hex`, or raw `64 KiB` `.bin` **100% in memory** without Wine or external tools. Pre-flight `SR-7` verifies ARMv6-M vectors, C989M USB descriptors, OEM Enter-ISP magic, factory table tails, and the `CS1` `55 55 AA AA` footer; `SR-8` verifies Chip ID `0x00000320` and unlocked security before erase; `SR-9` `fsync`s all 5 live config tables to `~/.local/state/c989m/fw-backups/<timestamp>/` before entering ISP; `SR-10` withholds the `0x07` reboot command on any post-program checksum mismatch so the MCU stays safely recoverable in Mask-ROM (`0c45:7040`); and `SR-11` holds `c989mctl.lock` (plus `SIGINT`/`SIGTERM` deferral / GUI close lock) across backup → ISP flash → reboot → 5-table restore.
+- **100% file parity & standalone independence:** `c989m-gui` (pure Rust) and `c989mctl` (pure Python 3.11+ stdlib) never shell out to each other, yet share identical declarative TOML/JSON profiles ([`examples/profile.toml`](examples/profile.toml)), 5-file `.bin` flash backups (`top_0x10.bin` .. `fn_0x26.bin`), and firmware SHA-256 / `0x7855` halfword checksums.
 
 ---
 
@@ -68,15 +71,19 @@ Native Linux configurator, CLI, kernel HID-BPF patch, and Hyprland integration f
 | **Layout** | Edit **Top Layer** (`0x10`) and **Fn Layer** (`0x26`) with standard keys, `F13`–`F24`, modifier chords (`Ctrl`/`Shift`/`Alt`/`Super`/`RAlt`), mouse buttons, consumer media codes, disabled/blank, and factory defaults. Locked keys (`LFn`, `Backlight`, `RFn`) are clearly marked and selectable for status feedback. |
 | **Lighting** | Configure all **20 onboard RGB effects** (`Static` through `Single-off` + `User define`), brightness (`0..6`), speed (`0..9`), and full-spectrum toggle. In `User define`, click or click-drag to paint per-key RGB, right-click to erase, `Alt+Click` or `Middle-Click` to sample a key's color, or fill zones (`All`, `WASD`, `QWERDF`, `0–9`, `Numpad`, `Macros`, `Arrows`, `Invert`, `Clear`). |
 | **Smart Wheel** | Configure all 4 dial slots and ring LED colors across all 6 hardware-verified functions: **Volume**, **Task Switcher**, **Vertical Scroll**, **Display Brightness**, **Horizontal Scroll**, and **Keyboard Backlight**. |
-| **LED Tester** | Built-in 6-color per-key RGB hardware tester for checking switches and LEDs by group. Automatically saves original `0x12` lighting to `~/.cache/c989m/probe-restore-0x12.bin` before lighting a batch, with one-click restore. |
-| **System** | Switch between Live Hardware and Offline Demo Mode, create/restore validated 5-table `.bin` backups, reset Top/Fn layers into the staged buffer, inspect `settings_0x16.bin` (read-only), and toggle direct-apply mode. |
+| **LED Tester** | Clean 12-group (`Numpad`, `Macros`, `Nav`, `Bottom`, `Row 0`..`Row 6`, `All`) 6-color per-key RGB hardware tester for checking switches and LEDs in 6-key batches. Automatically saves original `0x12` lighting to `~/.cache/c989m/probe-restore-0x12.bin` before lighting a batch, with one-click restore. |
+| **System** | Inspect live `04 05` + USB `bcdDevice` firmware identity (`v1.82 · SN32F248B`), run **Firmware Update & Recovery** (`.exe` / `.hex` / `.bin` `SR-7` verification, 5-table preservation, and cold-boot `0c45:7040` Mask-ROM recovery), view embedded MIT & font licenses, switch between Live Hardware and Offline Demo Mode, create/restore 5-table `.bin` backups, inspect `settings_0x16.bin` (read-only), and toggle direct-apply mode. |
 
 ![Cloud Nine C989M Smart Wheel Configurator](docs/screenshots/wheel.png)
 
-### Built-in Diagnostics, Demo Mode & Direct Apply
-- **Linux Setup Checklist modal:** Click the top-bar status pill to inspect live read-only checks for USB enumeration (`0c45:8006`), non-root `/dev/hidraw*` permissions, and the `F13`–`F24` HID-BPF descriptor patch — complete with self-contained one-click copyable shell commands, **Re-check**, and one-click **Connect to Keyboard**. Never runs `sudo`.
-- **Offline Demo Mode (`--demo`):** Launches against the bundled sample fixture tables in [`backups/`](backups/) *(an example board dump with `F13`–`F20` left-column remaps — **not** factory defaults; always back up your own keyboard first)* so you can explore the UI and author/export profiles safely without writing to hardware. Demo Mode clearly labels its apply button **Simulate Apply** and disables hardware backups until connected to Live Hardware.
-- **Optional direct apply:** By default, **Apply** opens a **Review & Apply** modal showing exact per-table **Will flash** / **Unchanged** diffs and changed byte counts before flashing. Power users can check *"Skip this dialog next time"* (or toggle *"Confirm before flashing"* in **System**) to apply directly in one click — persisted in `~/.config/c989m/gui.toml` while keeping all 5 hardware safety gates active.
+### Built-in Diagnostics, BootROM Recovery, Demo Mode & Direct Apply
+- **Linux Setup Checklist modal:** Click the top-bar status pill to inspect live read-only checks for dual-PID USB enumeration (`0c45:8006` runtime + `0c45:7040` Mask-ROM recovery), non-root `/dev/hidraw*` permissions (including flagging older `v1.0` `8006`-only `udev` rules that lack `0c45:7040`), and the `F13`–`F24` HID-BPF descriptor patch — complete with copyable shell commands, **Re-check**, and one-click **Connect to Keyboard**. Never runs `sudo`.
+- **`0c45:7040` Mask-ROM BootROM recovery:** If a keyboard enumerates in cold-boot SONiX Mask-ROM ISP mode (`0c45:7040`, e.g. after a power loss mid-flash), `c989m-gui` automatically enters **BootROM Recovery Mode**, switches to **System → Firmware Update & Recovery**, pre-populates the latest timestamped backup from `~/.local/state/c989m/fw-backups/`, and lets you re-flash firmware and restore your 5 config tables in one guided flow.
+- **Non-skippable Firmware Flash Confirmation modal:** Even when *"Confirm before flashing"* is unchecked for routine keymap/RGB edits, firmware programming always presents an explicit confirmation modal with `SR-7` verification metadata (`0x7855` halfword checksum, SHA-256), backup destination, and a locked 1,024-page progress checklist (`SR-11`).
+- **Offline Demo Mode (`--demo`):** Launches against the bundled sample fixture tables in [`backups/`](backups/) *(an example board dump with `F13`–`F20` left-column remaps — **not** factory defaults; always back up your own keyboard first)* so you can explore the UI, test profile authoring, and simulate the 1,024-page firmware update pipeline (`MockIspTransport`) with zero hardware I/O.
+- **Optional direct apply (routine config tables only):** By default, **Apply** opens a **Review & Apply** modal showing exact per-table **Will flash** / **Unchanged** diffs and changed byte counts before flashing. Power users can check *"Skip this dialog next time"* (or toggle *"Confirm before flashing"* in **System**) — persisted in `~/.config/c989m/gui.toml` while keeping all 5 hardware safety gates active.
+
+![Cloud Nine C989M Firmware Flash Confirmation Modal](docs/screenshots/firmware_modal.png)
 
 ---
 
@@ -86,21 +93,22 @@ Native Linux configurator, CLI, kernel HID-BPF patch, and Hyprland integration f
 
 | Subcommand | Description |
 | :--- | :--- |
-| `status` | Read current lighting mode/color, all 4 Smart Wheel slots, Top-layer key overrides, and active Fn-layer bindings. |
+| `status` | Read live firmware version (`04 05` + `bcdDevice`, or `0c45:7040` BootROM recovery status), lighting mode/color, all 4 Smart Wheel slots, Top-layer overrides, and active Fn-layer bindings. |
 | `backup [DIR]` | Dump all 5 onboard flash tables (`top_0x10.bin`, `lighting_0x12.bin`, `settings_0x16.bin`, `wheel_0x24.bin`, `fn_0x26.bin`). |
 | `restore PATH` | Strictly validate and diff-only restore a backup directory or single `.bin` file (`--dry-run`, `--validate-only`, `--table`, `--force-all`). |
 | `rgb` | Set global lighting mode (`static`, `breath`, `spectrum`, `user`, …), `-c RRGGBB`, `-b 0..6`, `-s 0..9`, `-r 0\|1`. |
 | `perkey` | Edit the 144-slot per-key LED table (`--clear`, `--fill RRGGBB`, `--set KEY:RRGGBB`, `-b 0..6`). |
 | `remap` | Read-modify-write a key slot on Top or Fn layer (`f13`, `ctrl+shift+x`, `mouse:back`, `consumer:0x0192`, `blank`, `default`). |
 | `wheel` | Configure Smart Wheel slot `1..4` function (`volume`, `task`, `scroll`, `brightness`, `hscroll`, `backlight`) and ring color. |
-| `keys` | Offline physical matrix & slot lookup (`--grid`, `--lookup NAME`, `--kind`, `--status`). |
+| `keys` | Offline 159-slot keymap & 144-slot per-key LED matrix lookup (`--grid`, `--lookup SPEC`, `--kind {keymap,led,both}`). |
 | `profile` | Declarative TOML/JSON profile management: `validate`, `diff`, `apply`, and `export`. |
-| `probe` | Flash-frugal 6-color per-key LED hardware tester: `report`, `plan`, `light`, and `restore`. |
+| `probe` | Flash-frugal 12-group 6-color per-key LED hardware tester: `report`, `plan`, `light`, and `restore` (`--group {numpad,macros,nav,bottom,row0..row6,all}` or `--slots`). |
+| `firmware` | SONiX `SN32F248B` firmware suite: `version [--json]`, offline `inspect <FILE> [--allow-custom-firmware] [--json]`, and `update <FILE> [--dry-run] [--factory-defaults] [--restore-from DIR] [--allow-custom-firmware] [--yes]`. |
 
 ### Quick CLI Examples
 
 ```bash
-# Inspect current keyboard state
+# Inspect current keyboard state (including live 04 05 firmware version)
 ./c989mctl status
 
 # Take a full 5-table backup before experimenting
@@ -121,15 +129,41 @@ Native Linux configurator, CLI, kernel HID-BPF patch, and Hyprland integration f
 # Set static cyan backlight at brightness 5, or light WASD in per-key User mode
 ./c989mctl rgb -m static -c 22d3ee -b 5
 ./c989mctl perkey --clear --set W:ffffff --set A:ffffff --set S:ffffff --set D:ffffff -b 5
+
+# Inspect the physical 18-column matrix or preview a 6-color LED Hardware Tester batch offline
+./c989mctl keys --grid --kind both
+./c989mctl probe plan --group numpad
+```
+
+### Firmware Inspection, Update & `0c45:7040` BootROM Recovery (`c989mctl firmware`)
+
+```bash
+# Read live firmware version via 04 05 Device Info + USB bcdDevice (strictly read-only)
+./c989mctl firmware version
+./c989mctl firmware version --json
+
+# Offline SR-7 inspection of the official Windows updater .exe, .hex, or 64 KiB .bin (zero USB I/O)
+./c989mctl firmware inspect C989_FW_Upgrade_V1.82.exe
+./c989mctl firmware inspect C989_FW_Upgrade_V1.82.exe --json
+
+# Dry-run pre-flight against live hardware (validates image + live 5 tables, zero writes / zero ISP packets)
+./c989mctl firmware update C989_FW_Upgrade_V1.82.exe --dry-run
+
+# Update firmware while automatically backing up & restoring all 5 config tables
+# (pass --factory-defaults to skip post-flash restore, --allow-custom-firmware for custom builds, --yes for scripts)
+./c989mctl firmware update C989_FW_Upgrade_V1.82.exe
+
+# Cold-boot 0c45:7040 SONiX Mask-ROM ISP recovery (optionally restoring a saved 5-table backup folder)
+./c989mctl firmware update C989_FW_Upgrade_V1.82.exe --restore-from ~/.config/c989m/backup-factory
 ```
 
 ---
 
 ## Linux Setup & Installation
 
-### 1. Non-Root USB Access (`udev`)
+### 1. Non-Root Dual-PID USB Access (`udev`)
 
-Install [`udev/70-c989m.rules`](udev/70-c989m.rules) so your logged-in desktop session gets `uaccess` read/write access to interface `00` (`/dev/hidraw*`) without `sudo`:
+Install [`udev/70-c989m.rules`](udev/70-c989m.rules) so your logged-in desktop session gets `uaccess` read/write access on interface `00` (`/dev/hidraw*`) for **both** normal runtime operation (`0c45:8006`) and cold-boot SONiX `SN32F248B` Mask-ROM ISP recovery (`0c45:7040`) without `sudo` *(users upgrading from `v1.0` should reinstall this rule so `0c45:7040` recovery is covered)*:
 
 ```bash
 sudo install -Dm644 udev/70-c989m.rules /etc/udev/rules.d/70-c989m.rules
@@ -162,18 +196,21 @@ Requires **Rust `1.89+`** (Edition 2024 — install via [`rustup`](https://rustu
 
 ```bash
 cd rust
-cargo build --release -p c989m-gui
+cargo build --release --locked -p c989m-gui
 
-# Launch against your connected keyboard (falls back to Demo Mode if unplugged)
+# Launch against your connected keyboard (or 0c45:7040 BootROM recovery; falls back to Demo Mode if unplugged)
 ./target/release/c989m-gui
 
 # Or launch explicitly in offline Demo Mode
 ./target/release/c989m-gui --demo
+
+# Print embedded MIT and bundled font licenses (OFL-1.1 + Bitstream Vera / DejaVu) without opening a window
+./target/release/c989m-gui --licenses
 ```
 
 ### 4. User Install (`~/.local/bin`, No `sudo`)
 
-[`packaging/install-user.sh`](packaging/install-user.sh) creates symlinks in `~/.local/bin` (and optionally installs the desktop launcher into `~/.local/share/applications/c989m.desktop`) and runs read-only `udev` / `HID-BPF` diagnostics:
+[`packaging/install-user.sh`](packaging/install-user.sh) creates symlinks in `~/.local/bin` (and optionally installs the desktop launcher into `~/.local/share/applications/c989m.desktop`) and runs read-only `udev` (including `0c45:7040` BootROM rule coverage) and `HID-BPF` diagnostics:
 
 ```bash
 # CLI only

@@ -16,9 +16,11 @@ from unittest import mock
 from c989m.keymap import KEYMAP_SLOTS_INFO, LED_SLOTS, LED_SLOTS_INFO, MATRIX_COLS, resolve_led_slot
 from c989m.probe import (
     DEFAULT_BACKUP_PATH,
+    DEFAULT_PROBE_GROUP,
     PROBE_GROUPS,
     PROBE_PALETTE,
     ProbeBatch,
+    ProbeEntry,
     build_probe_batches,
     build_probe_lighting_table,
     cmd_probe,
@@ -94,9 +96,8 @@ class TestProbePaletteAndGroups(unittest.TestCase):
         self.assertEqual(len(set(names)), 6)
         self.assertEqual(len(set(hexes)), 6)
 
-    def test_curated_groups_exist_and_resolve(self) -> None:
-        expected_groups = {
-            "uncertain",
+    def test_twelve_physical_groups_exist_and_resolve(self) -> None:
+        expected_groups = (
             "macros",
             "nav",
             "numpad",
@@ -108,21 +109,19 @@ class TestProbePaletteAndGroups(unittest.TestCase):
             "row4",
             "row5",
             "row6",
-            "inferred",
             "all",
-        }
-        self.assertTrue(expected_groups.issubset(PROBE_GROUPS.keys()))
-        self.assertEqual(PROBE_GROUPS["uncertain"], [])
-        self.assertEqual(PROBE_GROUPS["inferred"], [])
+        )
+        self.assertEqual(tuple(PROBE_GROUPS.keys()), expected_groups)
+        self.assertEqual(len(PROBE_GROUPS), 12)
+        self.assertEqual(DEFAULT_PROBE_GROUP, "numpad")
 
         for group_name, keys in PROBE_GROUPS.items():
-            if group_name not in ("uncertain", "inferred"):
-                self.assertGreater(len(keys), 0, f"Group '{group_name}' should not be empty")
+            self.assertGreater(len(keys), 0, f"Group '{group_name}' should not be empty")
             for spec in keys:
                 slot = resolve_led_slot(spec)
                 self.assertTrue(0 <= slot < LED_SLOTS)
 
-    def test_row_inferred_and_all_groups_match_keymap(self) -> None:
+    def test_row_and_all_groups_match_keymap(self) -> None:
         for row in range(7):
             slots = [resolve_led_slot(k) for k in PROBE_GROUPS[f"row{row}"]]
             expected = sorted(
@@ -130,21 +129,16 @@ class TestProbePaletteAndGroups(unittest.TestCase):
             )
             self.assertEqual(slots, expected)
 
-        inferred_slots = [resolve_led_slot(k) for k in PROBE_GROUPS["inferred"]]
-        expected_inferred = sorted(
-            s for s, info in LED_SLOTS_INFO.items() if info.status == "inferred"
-        )
-        self.assertEqual(inferred_slots, expected_inferred)
-
         all_slots = [resolve_led_slot(k) for k in PROBE_GROUPS["all"]]
         self.assertEqual(all_slots, sorted(LED_SLOTS_INFO.keys()))
 
 
 class TestBuildProbeBatches(unittest.TestCase):
-    def test_default_uncertain_and_inferred_groups_are_empty_when_all_verified(self) -> None:
-        self.assertEqual(build_probe_batches(), [])
-        self.assertEqual(build_probe_batches(group="uncertain"), [])
-        self.assertEqual(build_probe_batches(group="inferred"), [])
+    def test_default_group_is_numpad(self) -> None:
+        default_batches = build_probe_batches()
+        numpad_batches = build_probe_batches(group="numpad")
+        self.assertEqual(default_batches, numpad_batches)
+        self.assertEqual(len(default_batches), 3)
 
     def test_multibatch_chunking_numpad(self) -> None:
         batches = build_probe_batches(group="numpad")
@@ -167,26 +161,10 @@ class TestBuildProbeBatches(unittest.TestCase):
         # RSPACE=109, RFN=96, W=39, slot0=0, "0"=29
         self.assertEqual([e.slot for e in b.entries], [109, 96, 39, 0, 29])
         self.assertEqual([e.label for e in b.entries], ["RSPACE", "RFN", "W", "slot0", "0"])
-        self.assertEqual(b.entries[3].status, "unmapped")
+        self.assertEqual(b.entries[3].section, "unmapped")
         self.assertEqual((b.entries[3].row, b.entries[3].col), (0, 0))
-        self.assertEqual(b.entries[2].status, "verified")
-
-    def test_only_inferred_filters_verified_and_unmapped(self) -> None:
-        # Row 2 is 100% LED-verified -> only_inferred returns empty list
-        row2_all = build_probe_batches(group="row2", only_inferred=False)
-        row2_inf = build_probe_batches(group="row2", only_inferred=True)
-        self.assertTrue(len(row2_all) > 0)
-        self.assertEqual(row2_inf, [])
-
-        # Row 5 (including LEFT = 99) is now 100% LED-verified -> only_inferred returns empty list
-        row5_all = build_probe_batches(group="row5", only_inferred=False)
-        row5_inf = build_probe_batches(group="row5", only_inferred=True)
-        all_labels = [e.label for b in row5_all for e in b.entries]
-        self.assertIn("LEFT", all_labels)
-        self.assertEqual(row5_inf, [])
-
-        # Only verified slots -> empty batch list
-        self.assertEqual(build_probe_batches(slots=["W", "A", "S", "D"], only_inferred=True), [])
+        self.assertEqual(b.entries[2].section, "alpha")
+        self.assertFalse(hasattr(ProbeEntry, "note"))
 
     def test_batch_size_limits_and_invalid_inputs(self) -> None:
         batches = build_probe_batches(group="macros", batch_size=2)
@@ -199,13 +177,13 @@ class TestBuildProbeBatches(unittest.TestCase):
 
         for bad_size in (0, -1, 7, True):
             with self.assertRaises(ValueError):
-                build_probe_batches(group="uncertain", batch_size=bad_size)  # type: ignore[arg-type]
+                build_probe_batches(group="numpad", batch_size=bad_size)  # type: ignore[arg-type]
 
         with self.assertRaises(ValueError):
             build_probe_batches(group="nonexistent")
 
         with self.assertRaises(ValueError):
-            build_probe_batches(group="uncertain", slots=["NUMLOCK"])
+            build_probe_batches(group="numpad", slots=["NUMLOCK"])
 
         with self.assertRaises(ValueError):
             build_probe_batches(slots=[])
@@ -216,11 +194,12 @@ class TestBuildProbeBatches(unittest.TestCase):
         self.assertIn("Batch 1/1 (1 key(s)):", legend)
         self.assertIn("Color", legend)
         self.assertIn("Expected Key", legend)
+        self.assertIn("Section", legend)
         self.assertIn("RED", legend)
         self.assertIn("#ff0000", legend)
         self.assertIn("LEFT", legend)
         self.assertIn("r5,c9", legend)
-        self.assertIn("verified", legend)
+        self.assertIn("nav", legend)
 
 
 class TestBuildProbeLightingTable(unittest.TestCase):
@@ -522,17 +501,12 @@ class TestRunProbeLightAndRestore(unittest.TestCase):
 
 
 class TestCoverageReport(unittest.TestCase):
-    def test_coverage_report_contains_counts_and_groups(self) -> None:
+    def test_coverage_report_contains_counts_and_twelve_groups(self) -> None:
         report = format_coverage_report()
-        km_ver = sum(1 for i in KEYMAP_SLOTS_INFO.values() if i.status == "verified")
-        km_inf = len(KEYMAP_SLOTS_INFO) - km_ver
-        led_ver = sum(1 for i in LED_SLOTS_INFO.values() if i.status == "verified")
-        led_inf = len(LED_SLOTS_INFO) - led_ver
-
-        self.assertIn(f"verified: {km_ver}, inferred: {km_inf}", report)
-        self.assertIn("verified: 114, inferred: 0", report)
-        self.assertIn("All 114/114 mapped LED slots are hardware-verified", report)
-        for group_name in ("uncertain", "macros", "nav", "numpad", "bottom", "row0", "row6", "inferred", "all"):
+        self.assertIn(f"{len(KEYMAP_SLOTS_INFO)}/159 mapped", report)
+        self.assertIn(f"{len(LED_SLOTS_INFO)}/144 mapped", report)
+        self.assertIn("12 groups", report)
+        for group_name in ("macros", "nav", "numpad", "bottom", "row0", "row6", "all"):
             self.assertIn(group_name, report)
 
 
@@ -547,24 +521,26 @@ class TestProbeCLI(unittest.TestCase):
     def test_cli_report_and_plan_offline(self) -> None:
         rc, out, _ = _run_probe_cli(["probe", "report"], dev=None)
         self.assertEqual(rc, 0)
-        self.assertIn("Matrix Verification Coverage", out)
-        self.assertIn("uncertain", out)
+        self.assertIn("6-Color LED Hardware Tester", out)
+        self.assertIn("numpad", out)
 
-        rc, out, _ = _run_probe_cli(["probe", "plan", "--group", "uncertain"], dev=None)
+        # Default plan uses numpad
+        rc, out, _ = _run_probe_cli(["probe", "plan"], dev=None)
         self.assertEqual(rc, 0)
-        self.assertIn("All 114/114 mapped LED slots are hardware-verified", out)
-
-        rc, out, _ = _run_probe_cli(["probe", "plan", "--group", "numpad"], dev=None)
-        self.assertEqual(rc, 0)
+        self.assertIn("group=numpad", out)
         self.assertIn("3 batch(es)", out)
         self.assertIn("NUMLOCK", out)
         self.assertIn("RED", out)
 
-        rc, out, _ = _run_probe_cli(
-            ["probe", "plan", "--slots", "W", "A", "--only-inferred"], dev=None
-        )
+        rc, out, _ = _run_probe_cli(["probe", "plan", "--group", "macros"], dev=None)
         self.assertEqual(rc, 0)
-        self.assertIn("No matching LED slots", out)
+        self.assertIn("2 batch(es)", out)
+        self.assertIn("M1", out)
+
+        rc, out, _ = _run_probe_cli(["probe", "plan", "--slots", "W", "A"], dev=None)
+        self.assertEqual(rc, 0)
+        self.assertIn("1 batch(es)", out)
+        self.assertIn("W", out)
 
     def test_cli_light_and_restore_lifecycle(self) -> None:
         dev = MemoryDevice.from_backup_dir(BACKUPS_DIR)
@@ -574,22 +550,14 @@ class TestProbeCLI(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             backup_file = str(pathlib.Path(tmp) / "probe-0x12.bin")
 
-            # Empty uncertain group exits 0 cleanly without flashing
+            # Dry run (defaulting --group to numpad when omitted)
             rc, out, _ = _run_probe_cli(
-                ["probe", "light", "--group", "uncertain", "--backup-file", backup_file],
-                dev=dev,
-            )
-            self.assertEqual(rc, 0)
-            self.assertIn("All 114/114 mapped LED slots are hardware-verified", out)
-            self.assertEqual(len(dev.writes), 0)
-
-            # Dry run
-            rc, out, _ = _run_probe_cli(
-                ["probe", "light", "--group", "numpad", "--dry-run", "--backup-file", backup_file],
+                ["probe", "light", "--dry-run", "--backup-file", backup_file],
                 dev=dev,
             )
             self.assertEqual(rc, 0)
             self.assertIn("[DRY-RUN]", out)
+            self.assertIn("NUMLOCK", out)
             self.assertEqual(len(dev.writes), 0)
             self.assertFalse(pathlib.Path(backup_file).exists())
 

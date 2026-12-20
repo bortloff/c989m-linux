@@ -1,4 +1,12 @@
-"""Low-level HID Feature Report transport and table definitions for Cloud Nine C989M."""
+"""Low-level HID Feature Report transport and table definitions for Cloud Nine C989M.
+
+Hardware provenance (*Works On My Machine / YMMV*): every runtime opcode
+(`04 18` / `04 <op>` / `04 02` / `04 f0` / `04 05`), table size, chunk count and
+internal NOR flash offset (`0x9000..0xA6BF`) in this module was proven on a
+single retail Cloud Nine C989M unit (`0c45:8006` `if00`, firmware `v1.82.0.0`),
+plus its SONiX `SN32F248B` Mask-ROM ISP recovery enumeration (`0c45:7040`).
+Other production batches or the sibling `0c45:8009` PID are untested.
+"""
 
 from __future__ import annotations
 
@@ -12,10 +20,25 @@ import os
 import pathlib
 import struct
 import tempfile
+import threading
 import time
 from typing import Iterator, Protocol
 
+VID_SONIX = 0x0C45
+PID_C989M = 0x8006
+PID_C989M_ALT = 0x8009  # Sibling C989 PID accepted in firmware descriptors (untested by author)
+PID_SONIX_BOOTROM = 0x7040  # Cold-boot SN32F248B Mask-ROM ISP recovery PID
+
 VID_PID = "00000C45:00008006"
+VID_PID_BOOTROM = "00000C45:00007040"
+
+MODE_RUNTIME = "runtime"  # 0c45:8006 if00 runtime keyboard firmware
+MODE_BOOTROM = "bootrom_recovery"  # 0c45:7040 if00 SONiX Mask-ROM ISP
+
+# Read-only `04 05` Device Info block @ internal flash 0x9000 (2 x 64 B chunks).
+OP_READ_DEVICE_INFO = 0x05
+DEVICE_INFO_CHUNKS = 2
+DEVICE_INFO_HEADER = b"\x40\x30\x00\x00"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -64,6 +87,75 @@ def checksum16(payload: bytes | bytearray) -> int:
     return sum(payload) & 0xFFFF
 
 
+def format_bcd(bcd: int) -> str:
+    """Format a 16-bit BCD firmware version (``0x0182`` -> ``"1.82"``)."""
+    return f"{(bcd >> 8) & 0xFF:x}.{bcd & 0xFF:02x}"
+
+
+@dataclasses.dataclass(frozen=True)
+class DeviceInfoReport:
+    """Parsed `04 05` Device Info block (`0x9000..0x907F`) and/or USB `bcdDevice`."""
+
+    header: bytes
+    vid: int
+    pid: int
+    bcd_version: int
+    usb_bcd_device: int | None = None
+    source: str = "04 05"  # "04 05" (HID Device Info) or "bcdDevice" (sysfs fallback)
+
+    @property
+    def bcd_version_str(self) -> str:
+        return format_bcd(self.bcd_version)
+
+    @property
+    def usb_bcd_mismatch(self) -> bool:
+        return self.usb_bcd_device is not None and self.usb_bcd_device != self.bcd_version
+
+    def to_json_dict(self) -> dict[str, object]:
+        return {
+            "mode": MODE_RUNTIME,
+            "vid": self.vid,
+            "pid": self.pid,
+            "bcd_version": self.bcd_version,
+            "bcd_version_str": self.bcd_version_str,
+            "usb_bcd_device": self.usb_bcd_device,
+            "source": self.source,
+        }
+
+
+def build_device_info_block(
+    bcd_version: int = 0x0182,
+    *,
+    vid: int = VID_SONIX,
+    pid: int = PID_C989M,
+) -> bytes:
+    """Build a 128-byte `04 05` Device Info block (v1.82 default)."""
+    head = DEVICE_INFO_HEADER + struct.pack("<HHH", vid, pid, bcd_version) + b"\xff\xff"
+    return head.ljust(DEVICE_INFO_CHUNKS * 64, b"\x00")
+
+
+def parse_device_info_block(data: bytes | bytearray, usb_bcd_device: int | None = None) -> DeviceInfoReport:
+    """Validate and parse a 128-byte `04 05` Device Info block."""
+    raw = bytes(data)
+    if len(raw) != DEVICE_INFO_CHUNKS * 64:
+        raise RuntimeError(
+            f"04 05 Device Info expected {DEVICE_INFO_CHUNKS * 64}B, got {len(raw)}B"
+        )
+    if raw[:4] != DEVICE_INFO_HEADER:
+        raise RuntimeError(
+            f"04 05 Device Info header {raw[:4].hex()} != expected {DEVICE_INFO_HEADER.hex()}"
+        )
+    vid, pid, bcd = struct.unpack_from("<HHH", raw, 4)
+    return DeviceInfoReport(
+        header=raw[:4],
+        vid=vid,
+        pid=pid,
+        bcd_version=bcd,
+        usb_bcd_device=usb_bcd_device,
+        source="04 05",
+    )
+
+
 def default_lock_path() -> str:
     """Return the canonical shared HID lock file path.
 
@@ -81,21 +173,54 @@ def default_lock_path() -> str:
     return f"/tmp/c989mctl-{os.geteuid()}.lock"
 
 
+_LOCK_STATE = threading.local()
+
+
+def _held_locks() -> dict[str, int]:
+    held = getattr(_LOCK_STATE, "held", None)
+    if held is None:
+        held = {}
+        _LOCK_STATE.held = held
+    return held
+
+
+def hid_lock_held(lock_path: str | None = None) -> bool:
+    """Return True if the current thread already holds ``hid_lock`` on ``lock_path``."""
+    key = os.path.abspath(lock_path or default_lock_path())
+    return _held_locks().get(key, 0) > 0
+
+
 @contextlib.contextmanager
 def hid_lock(
     lock_path: str | None = None,
     timeout: float | None = None,
 ) -> Iterator[None]:
-    """Acquire an exclusive flock around a single HID table transaction.
+    """Acquire an exclusive, re-entrant flock around a HID transaction.
 
     Skipped when ``C989M_LOCK_HELD=1`` is set in the environment (for example
     when invoked under ``hypr/c989m-hook.sh`` which already holds the lock).
+
+    Re-entrant within the same thread (``SR-11``): an outer ``with hid_lock():``
+    spanning pre-flash backup -> ISP flash -> USB re-enumeration -> 5-table
+    restore keeps the *same* ``flock`` descriptor held, and nested per-table
+    ``read_table``/``write_table`` transactions become no-ops instead of
+    deadlocking or dropping the lock mid-update.
     """
     if os.environ.get("C989M_LOCK_HELD") == "1":
         yield
         return
 
     path = lock_path or default_lock_path()
+    key = os.path.abspath(path)
+    held = _held_locks()
+    if held.get(key, 0) > 0:
+        held[key] += 1
+        try:
+            yield
+        finally:
+            held[key] -= 1
+        return
+
     if timeout is None:
         raw_timeout = os.environ.get("C989M_LOCK_TIMEOUT") or "5"
         try:
@@ -132,7 +257,11 @@ def hid_lock(
                         f"Timed out after {timeout_s:g}s waiting for HID lock {path}"
                     ) from exc
                 time.sleep(min(0.02, remaining))
-        yield
+        held[key] = 1
+        try:
+            yield
+        finally:
+            held.pop(key, None)
     finally:
         if acquired:
             try:
@@ -188,13 +317,12 @@ def _hidraw_sort_key(uevent_path: str) -> tuple[int, int, str]:
     return (1, 0, name)
 
 
-def find_hidraw_if0(sysfs_root: str = "/sys") -> str:
-    """Locate the /dev/hidraw* node for Cloud Nine C989M interface 00."""
+def _scan_hidraw_if0(sysfs_root: str, vid_pid: str, *, check_rdesc: bool) -> str | None:
     pattern = os.path.join(sysfs_root, "class", "hidraw", "hidraw*", "device", "uevent")
     for uevent in sorted(glob.glob(pattern), key=_hidraw_sort_key):
         try:
             with open(uevent, "r", encoding="utf-8", errors="ignore") as f:
-                if VID_PID not in f.read().upper():
+                if vid_pid not in f.read().upper():
                     continue
             hidraw_name = os.path.basename(os.path.dirname(os.path.dirname(uevent)))
             dev_dir = os.path.realpath(os.path.dirname(uevent))
@@ -205,7 +333,7 @@ def find_hidraw_if0(sysfs_root: str = "/sys") -> str:
                 if f.read().strip() != "00":
                     continue
             rdesc_file = os.path.join(dev_dir, "report_descriptor")
-            if os.path.exists(rdesc_file):
+            if check_rdesc and os.path.exists(rdesc_file):
                 try:
                     with open(rdesc_file, "rb") as rf:
                         rdesc = rf.read()
@@ -216,7 +344,68 @@ def find_hidraw_if0(sysfs_root: str = "/sys") -> str:
             return f"/dev/{hidraw_name}"
         except OSError:
             continue
-    raise RuntimeError("C989M (0c45:8006) interface 00 not found under /dev/hidraw*")
+    return None
+
+
+def find_hidraw_if0(sysfs_root: str = "/sys") -> str:
+    """Locate the /dev/hidraw* node for Cloud Nine C989M runtime interface 00 (0c45:8006)."""
+    found = _scan_hidraw_if0(sysfs_root, VID_PID, check_rdesc=True)
+    if found is None:
+        raise RuntimeError("C989M (0c45:8006) interface 00 not found under /dev/hidraw*")
+    return found
+
+
+def find_bootrom_hidraw_if0(sysfs_root: str = "/sys") -> str:
+    """Locate the /dev/hidraw* node for SONiX SN32F248B Mask-ROM ISP (0c45:7040) if00."""
+    found = _scan_hidraw_if0(sysfs_root, VID_PID_BOOTROM, check_rdesc=False)
+    if found is None:
+        raise RuntimeError("SONiX Mask-ROM ISP (0c45:7040) interface 00 not found under /dev/hidraw*")
+    return found
+
+
+def read_usb_bcd_device(dev_path: str, sysfs_root: str = "/sys") -> int | None:
+    """Return the USB ``bcdDevice`` (e.g. ``0x0182``) for a hidraw node via sysfs, or None."""
+    basename = os.path.basename(os.path.realpath(dev_path))
+    sys_dev_link = os.path.join(sysfs_root, "class", "hidraw", basename, "device")
+    try:
+        hid_dir = os.path.realpath(sys_dev_link)
+        usb_device_dir = os.path.dirname(os.path.dirname(hid_dir))
+        with open(os.path.join(usb_device_dir, "bcdDevice"), "r", encoding="utf-8") as f:
+            raw = f.read().strip()
+        return int(raw, 16) if raw else None
+    except (OSError, ValueError):
+        return None
+
+
+@dataclasses.dataclass(frozen=True)
+class DiscoveredDevice:
+    """Result of dual-PID discovery (runtime 0c45:8006 vs BootROM 0c45:7040)."""
+
+    path: str
+    mode: str
+    vid: int
+    pid: int
+    usb_bcd_device: int | None = None
+
+
+def discover_c989m_device(sysfs_root: str = "/sys") -> DiscoveredDevice:
+    """Discover runtime ``0c45:8006`` if00 first, then Mask-ROM ``0c45:7040`` if00."""
+    runtime = _scan_hidraw_if0(sysfs_root, VID_PID, check_rdesc=True)
+    if runtime is not None:
+        return DiscoveredDevice(
+            path=runtime,
+            mode=MODE_RUNTIME,
+            vid=VID_SONIX,
+            pid=PID_C989M,
+            usb_bcd_device=read_usb_bcd_device(runtime, sysfs_root),
+        )
+    bootrom = _scan_hidraw_if0(sysfs_root, VID_PID_BOOTROM, check_rdesc=False)
+    if bootrom is not None:
+        return DiscoveredDevice(path=bootrom, mode=MODE_BOOTROM, vid=VID_SONIX, pid=PID_SONIX_BOOTROM)
+    raise RuntimeError(
+        "Neither C989M runtime (0c45:8006) nor SONiX Mask-ROM ISP (0c45:7040) "
+        "interface 00 found under /dev/hidraw*"
+    )
 
 
 def verify_hidraw_device(dev_path: str, sysfs_root: str = "/sys") -> None:
@@ -370,6 +559,53 @@ class HidrawDevice:
                 )
             return data
 
+    def read_device_info(self) -> DeviceInfoReport:
+        """Read the 128-byte `04 05` Device Info block with `04 02` checksum verification.
+
+        Records sysfs USB ``bcdDevice`` as a cross-check; falls back to it alone if
+        the `04 05` exchange fails but ``bcdDevice`` is available.
+        """
+        usb_bcd = read_usb_bcd_device(self.path) if self.path else None
+        try:
+            with hid_lock():
+                _open_session(self.fd)
+                _set_feature(
+                    self.fd,
+                    _pkt(0x04, OP_READ_DEVICE_INFO, 0, 0, 0, 0, 0, 0, DEVICE_INFO_CHUNKS),
+                )
+                first = _get_feature(self.fd)
+                if (
+                    first[:2] == bytes([0x04, OP_READ_DEVICE_INFO])
+                    and first[3] == 0xFF
+                    and all(b == 0 for b in first[4:64])
+                ):
+                    raise RuntimeError(f"Read 04 05 NACK: {first[:8].hex()}")
+                data = bytearray(first)
+                for _ in range(DEVICE_INFO_CHUNKS - 1):
+                    data.extend(_get_feature(self.fd))
+                _set_feature(self.fd, _pkt(0x04, 0x02))
+                r = _get_feature(self.fd)
+                if r[:4] != b"\x04\x02\x00\x01":
+                    raise RuntimeError(f"Read verify (04 02) failed on 04 05: {r[:8].hex()}")
+                got = struct.unpack_from("<H", r, 4)[0]
+                exp = checksum16(data)
+                if got != exp:
+                    raise RuntimeError(
+                        f"Read checksum mismatch on 04 05: dev=0x{got:04x} local=0x{exp:04x}"
+                    )
+            return parse_device_info_block(data, usb_bcd_device=usb_bcd)
+        except (RuntimeError, OSError):
+            if usb_bcd is None:
+                raise
+            return DeviceInfoReport(
+                header=b"",
+                vid=VID_SONIX,
+                pid=PID_C989M,
+                bcd_version=usb_bcd,
+                usb_bcd_device=usb_bcd,
+                source="bcdDevice",
+            )
+
     def write_table(self, write_op: int, payload: bytes) -> None:
         if write_op not in TABLES_BY_WRITE_OP:
             raise ValueError(f"Unsupported write opcode: 0x{write_op:02x}")
@@ -419,10 +655,19 @@ class HidrawDevice:
 class MemoryDevice:
     """In-memory mock C989M device enforcing identical table-size guardrails."""
 
-    def __init__(self, tables_by_name: dict[str, bytes | bytearray] | None = None) -> None:
+    def __init__(
+        self,
+        tables_by_name: dict[str, bytes | bytearray] | None = None,
+        *,
+        bcd_version: int = 0x0182,
+        usb_bcd_device: int | None = 0x0182,
+    ) -> None:
         self._tables: dict[int, bytearray] = {}
         self.reads: list[int] = []
         self.writes: list[tuple[int, bytes]] = []
+        self.device_info_block = build_device_info_block(bcd_version)
+        self.usb_bcd_device = usb_bcd_device
+        self.device_info_reads = 0
         for name, spec in TABLES.items():
             if tables_by_name and name in tables_by_name:
                 raw = bytes(tables_by_name[name])
@@ -457,6 +702,11 @@ class MemoryDevice:
             raise ValueError(f"Unsupported read opcode: 0x{read_op:02x}")
         self.reads.append(read_op)
         return bytearray(self._tables[read_op])
+
+    def read_device_info(self) -> DeviceInfoReport:
+        """Serve the `04 05` Device Info block (v1.82 by default)."""
+        self.device_info_reads += 1
+        return parse_device_info_block(self.device_info_block, usb_bcd_device=self.usb_bcd_device)
 
     def write_table(self, write_op: int, payload: bytes) -> None:
         if write_op not in TABLES_BY_WRITE_OP:

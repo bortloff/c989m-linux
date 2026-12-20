@@ -1,4 +1,9 @@
 //! Low-level SONiX HID Feature Report wire protocol, transports, and table models.
+//!
+//! Hardware provenance notice (*Works On My Machine / YMMV*): all runtime opcodes (`04 18`,
+//! `04 05`, `04 10`–`04 27`, `04 02`, `04 f0`), internal `SN32F248B` NOR flash offsets
+//! (`0x9000..0xA6BF`), and dual-PID USB discovery (`0c45:8006` runtime + `0c45:7040` Mask-ROM
+//! ISP recovery) were proven on a single retail Cloud Nine C989M unit (`0c45:8006`, `v1.82.0.0`).
 
 use std::fmt;
 use std::fs::{File, OpenOptions, TryLockError};
@@ -8,18 +13,108 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::firmware::{FIRMWARE_PAGE_SIZE, FirmwareError, IspTransport, OEM_ENTER_ISP_MAGIC};
+
+// USB identity: observed on one retail C989M (`0c45:8006`, firmware `v1.82.0.0`, YMMV).
 /// SONiX USB Vendor ID.
 pub const VID_SONIX: u16 = 0x0C45;
-/// Cloud Nine C989M (ErgoFS) USB Product ID.
+/// Cloud Nine C989M (ErgoFS) runtime USB Product ID (single tested unit, `v1.82.0.0`).
 pub const PID_C989M: u16 = 0x8006;
+/// Sibling Cloud Nine C989 USB Product ID accepted in firmware descriptors (never hardware-tested).
+pub const PID_C989M_ALT: u16 = 0x8009;
+/// Cold-boot SONiX `SN32F248B` Mask-ROM ISP recovery USB Product ID (observed on the same unit).
+pub const PID_SONIX_BOOTROM: u16 = 0x7040;
 /// USB HID configuration interface (`if00`).
 pub const CONFIG_INTERFACE: i32 = 0;
 /// Fixed SONiX feature report payload length in bytes (excluding leading Report ID `0x00`).
 pub const PACKET_SIZE: usize = 64;
-/// Required inter-packet pacing delay in milliseconds.
+/// Required inter-packet pacing delay in milliseconds (empirically safe on `v1.82.0.0`, YMMV).
 pub const PACKET_PACING_MS: u64 = 20;
+/// Read-only runtime Device Info opcode (`04 05`, `2` chunks = `128 B` @ `0x9000`; `v1.82.0.0`).
+pub const OP_READ_DEVICE_INFO: u8 = 0x05;
+/// Fixed 64-byte chunk count for [`OP_READ_DEVICE_INFO`] (`128 B`).
+pub const DEVICE_INFO_CHUNKS: u8 = 2;
+/// Expected 4-byte header at `0x9000..0x9004` in [`OP_READ_DEVICE_INFO`] (seen on `v1.82.0.0`).
+pub const DEVICE_INFO_HEADER: [u8; 4] = [0x40, 0x30, 0x00, 0x00];
+/// Environment flag signalling that an outer wrapper already holds `c989mctl.lock` (`SR-11`).
+pub const LOCK_HELD_ENV: &str = "C989M_LOCK_HELD";
+
+/// Default `128 B` Device Info block served by [`MockHidTransport`] (`0c45:8006`, BCD `0x0182`).
+const fn default_device_info_block() -> [u8; PACKET_SIZE * 2] {
+    let mut block = [0u8; PACKET_SIZE * 2];
+    let head = [
+        0x40, 0x30, 0x00, 0x00, 0x45, 0x0C, 0x06, 0x80, 0x82, 0x01, 0xFF, 0xFF,
+    ];
+    let mut i = 0;
+    while i < head.len() {
+        block[i] = head[i];
+        i += 1;
+    }
+    block
+}
 /// Two-byte tail marker (`0xAA 0x55`) used by table and lighting records.
 pub const TAIL_MAGIC: [u8; 2] = [0xAA, 0x55];
+
+/// USB attachment mode of the discovered Cloud Nine C989M / SONiX controller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DeviceMode {
+    /// Normal runtime keyboard firmware (`0c45:8006` `if00`).
+    Runtime,
+    /// Cold-boot SONiX `SN32F248B` Mask-ROM ISP recovery mode (`0c45:7040` `if00`).
+    BootRomRecovery,
+}
+
+/// 16-bit Binary-Coded Decimal firmware version (e.g. `0x0182` -> `"1.82"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct BcdVersion(pub u16);
+
+impl BcdVersion {
+    /// Retail C989M baseline firmware version `1.82` (`0x0182`).
+    pub const V1_82: Self = Self(0x0182);
+
+    /// Construct a `BcdVersion` from a raw 16-bit BCD value.
+    pub const fn new(raw: u16) -> Self {
+        Self(raw)
+    }
+
+    /// Raw 16-bit BCD integer (`0x0182`).
+    pub const fn raw(self) -> u16 {
+        self.0
+    }
+}
+
+impl fmt::Display for BcdVersion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:x}.{:02x}", self.0 >> 8, self.0 & 0xFF)
+    }
+}
+
+/// Parsed `128 B` runtime Device Info block (`04 05` @ `0x9000..0x907F`) and USB `bcdDevice`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceInfoReport {
+    /// `04 05` header bytes `[0..4]` (`40 30 00 00`).
+    pub header: [u8; 4],
+    /// Little-endian Vendor ID at `0x9004..0x9005` (`0x0C45`).
+    pub vid: u16,
+    /// Little-endian Product ID at `0x9006..0x9007` (`0x8006`).
+    pub pid: u16,
+    /// Little-endian BCD version at `0x9008..0x9009` (`0x0182` -> `1.82`).
+    pub bcd_version: BcdVersion,
+    /// Optional USB descriptor `bcdDevice` from `hidapi::DeviceInfo::release_number()` / sysfs.
+    pub usb_bcd_device: Option<BcdVersion>,
+}
+
+impl DeviceInfoReport {
+    /// Cross-check `04 05` BCD against USB `bcdDevice` (`None` when `bcdDevice` is unavailable).
+    pub fn usb_bcd_matches(&self) -> Option<bool> {
+        self.usb_bcd_device.map(|usb| usb == self.bcd_version)
+    }
+
+    /// `true` when the block reports a Cloud Nine C989M identity (`0c45:8006` or `0c45:8009`).
+    pub const fn is_c989m_identity(&self) -> bool {
+        self.vid == VID_SONIX && (self.pid == PID_C989M || self.pid == PID_C989M_ALT)
+    }
+}
 
 const DEFAULT_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -331,6 +426,14 @@ pub enum ProtocolError {
         /// Read-back checksum.
         actual_sum: u16,
     },
+    /// Runtime `04 18` table operation attempted while device is in `0c45:7040` Mask-ROM recovery mode.
+    #[error(
+        "Runtime 04 18 table commands are unavailable in BootROM ISP Recovery Mode (0c45:7040)"
+    )]
+    BootRomModeUnsupported,
+    /// `04 05` Device Info report failed header, NACK, or checksum validation.
+    #[error("Invalid 04 05 Device Info report: {0}")]
+    InvalidDeviceInfo(String),
     /// Filesystem I/O error.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
@@ -514,10 +617,58 @@ pub struct HidLockGuard {
     file: File,
 }
 
+/// Parse a `C989M_LOCK_HELD` environment value (`"1"` means an outer wrapper holds the lock).
+fn lock_held_env_value(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
+fn begin_locked_transaction_with_env(
+    lock_held: bool,
+    env_value: Option<&str>,
+    path: &Path,
+    timeout: Duration,
+) -> Result<Option<HidLockGuard>, ProtocolError> {
+    if lock_held || lock_held_env_value(env_value) {
+        return Ok(None);
+    }
+    HidLockGuard::acquire(path, timeout).map(Some)
+}
+
+/// Shared per-transaction lock policy for live and mock transports (`SR-11`).
+///
+/// Returns `Ok(None)` without touching the lockfile when `lock_held` is set (outer
+/// transaction-spanning [`HidLockGuard`]) or `C989M_LOCK_HELD=1` is exported.
+fn begin_locked_transaction(
+    lock_held: bool,
+    path: &Path,
+    timeout: Duration,
+) -> Result<Option<HidLockGuard>, ProtocolError> {
+    let env_val = std::env::var(LOCK_HELD_ENV).ok();
+    begin_locked_transaction_with_env(lock_held, env_val.as_deref(), path, timeout)
+}
+
 impl HidLockGuard {
     /// Resolve the shared advisory lockfile path (`$C989M_LOCK_FILE`, `$XDG_RUNTIME_DIR/c989mctl.lock`, or per-UID `/tmp/c989mctl-<uid>.lock`).
     pub fn default_lock_path() -> PathBuf {
         platform::default_lock_path()
+    }
+
+    /// `true` when `C989M_LOCK_HELD=1` signals that an outer wrapper already holds the lock.
+    pub fn lock_held_externally() -> bool {
+        lock_held_env_value(std::env::var(LOCK_HELD_ENV).ok().as_deref())
+    }
+
+    /// Acquire the default shared lockfile with the default `5 s` timeout.
+    pub fn acquire_default() -> Result<Self, ProtocolError> {
+        Self::acquire(&Self::default_lock_path(), DEFAULT_LOCK_TIMEOUT)
+    }
+
+    /// Acquire a transaction-spanning lock for a multi-step operation (e.g. firmware update).
+    ///
+    /// Returns `Ok(None)` when `C989M_LOCK_HELD=1` (outer wrapper already holds the `flock`), so
+    /// nested callers never deadlock; otherwise holds the default lockfile until dropped (`SR-11`).
+    pub fn acquire_transaction() -> Result<Option<Self>, ProtocolError> {
+        begin_locked_transaction(false, &Self::default_lock_path(), DEFAULT_LOCK_TIMEOUT)
     }
 
     /// Acquire an exclusive advisory lock on `path`, polling with `File::try_lock` until `timeout`.
@@ -583,6 +734,16 @@ pub trait DeviceTransport: Send {
     /// Defaults to a no-op so in-memory / mock transports do not touch the filesystem.
     fn begin_transaction(&mut self) -> Result<Option<HidLockGuard>, ProtocolError> {
         Ok(None)
+    }
+
+    /// Current attachment mode of the underlying transport (`Runtime` vs `BootRomRecovery`).
+    fn mode(&self) -> DeviceMode {
+        DeviceMode::Runtime
+    }
+
+    /// Optional USB descriptor `bcdDevice` reported by the OS/HID layer.
+    fn usb_bcd_device(&self) -> Option<BcdVersion> {
+        None
     }
 }
 
@@ -677,6 +838,98 @@ impl<T: DeviceTransport> SonixDevice<T> {
     /// Unwrap and return the underlying transport.
     pub fn into_inner(self) -> T {
         self.transport
+    }
+
+    /// Read the 2-chunk (`128 B`) runtime Device Info block (`04 05` @ `0x9000..0x907F`) and verify `04 02` byte-sum.
+    pub fn read_device_info(&mut self) -> Result<DeviceInfoReport, ProtocolError> {
+        if self.transport.mode() == DeviceMode::BootRomRecovery {
+            return Err(ProtocolError::BootRomModeUnsupported);
+        }
+        let _lock = self.transport.begin_transaction()?;
+        self.open_session()?;
+        self.transport.send_feature(&cmd_packet(&[
+            0x04,
+            OP_READ_DEVICE_INFO,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            DEVICE_INFO_CHUNKS,
+        ]))?;
+
+        let chunk0 = self.transport.get_feature()?;
+        if chunk0[0] == 0x04
+            && chunk0[1] == OP_READ_DEVICE_INFO
+            && chunk0[3] == 0xFF
+            && chunk0[4..PACKET_SIZE].iter().all(|&b| b == 0)
+        {
+            return Err(ProtocolError::InvalidDeviceInfo(format!(
+                "04 05 NACK: {:02x?}",
+                reply_prefix(&chunk0)
+            )));
+        }
+        let chunk1 = self.transport.get_feature()?;
+
+        let mut data = [0u8; PACKET_SIZE * 2];
+        data[..PACKET_SIZE].copy_from_slice(&chunk0);
+        data[PACKET_SIZE..].copy_from_slice(&chunk1);
+
+        self.transport.send_feature(&cmd_packet(&[0x04, 0x02]))?;
+        let verify = self.transport.get_feature()?;
+        if verify[0..4] != [0x04, 0x02, 0x00, 0x01] {
+            return Err(ProtocolError::InvalidDeviceInfo(format!(
+                "04 02 verify failed after 04 05: {:02x?}",
+                reply_prefix(&verify)
+            )));
+        }
+        let dev_sum = u16::from_le_bytes([verify[4], verify[5]]);
+        let local_sum = checksum16(&data);
+        if dev_sum != local_sum {
+            return Err(ProtocolError::InvalidDeviceInfo(format!(
+                "04 05 checksum mismatch: device=0x{dev_sum:04x}, local=0x{local_sum:04x}"
+            )));
+        }
+
+        let header = [chunk0[0], chunk0[1], chunk0[2], chunk0[3]];
+        if header != DEVICE_INFO_HEADER {
+            return Err(ProtocolError::InvalidDeviceInfo(format!(
+                "unexpected 04 05 header {header:02x?}, expected {DEVICE_INFO_HEADER:02x?}"
+            )));
+        }
+
+        Ok(DeviceInfoReport {
+            header,
+            vid: u16::from_le_bytes([chunk0[4], chunk0[5]]),
+            pid: u16::from_le_bytes([chunk0[6], chunk0[7]]),
+            bcd_version: BcdVersion(u16::from_le_bytes([chunk0[8], chunk0[9]])),
+            usb_bcd_device: self.transport.usb_bcd_device(),
+        })
+    }
+
+    /// Resolve the live firmware version: `04 05` Device Info BCD, falling back to USB `bcdDevice`
+    /// when `04 05` is unavailable or malformed (never sends `04 18` in `0c45:7040` BootROM mode).
+    pub fn query_firmware_version(&mut self) -> Result<BcdVersion, ProtocolError> {
+        if self.transport.mode() == DeviceMode::BootRomRecovery {
+            return Err(ProtocolError::BootRomModeUnsupported);
+        }
+        match self.read_device_info() {
+            Ok(info) => Ok(info.bcd_version),
+            Err(
+                err @ (ProtocolError::InvalidDeviceInfo(_)
+                | ProtocolError::SessionOpenFailed(_)
+                | ProtocolError::Hid(_)),
+            ) => self.transport.usb_bcd_device().ok_or(err),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn ensure_runtime_mode(&self) -> Result<(), ProtocolError> {
+        if self.transport.mode() == DeviceMode::BootRomRecovery {
+            return Err(ProtocolError::BootRomModeUnsupported);
+        }
+        Ok(())
     }
 
     fn open_session(&mut self) -> Result<(), ProtocolError> {
@@ -858,6 +1111,7 @@ impl<T: DeviceTransport> TableDevice for SonixDevice<T> {
         table: TableId,
         on_progress: &mut dyn FnMut(usize, usize),
     ) -> Result<Vec<u8>, ProtocolError> {
+        self.ensure_runtime_mode()?;
         let _lock = self.transport.begin_transaction()?;
         self.read_table_unlocked(table, on_progress)
     }
@@ -888,91 +1142,324 @@ impl<T: DeviceTransport> TableDevice for SonixDevice<T> {
             });
         }
 
+        self.ensure_runtime_mode()?;
         let _lock = self.transport.begin_transaction()?;
         self.write_table_unlocked(table, payload, verify_readback, on_progress)
     }
 }
 
-/// Live USB HID transport using `hidapi` (`VID 0x0C45`, `PID 0x8006`, `if00`).
+/// Mask-ROM reopen poll window after the kernel drops the `0c45:8006` handle post Enter-ISP.
+const BOOTROM_REOPEN_TIMEOUT: Duration = Duration::from_secs(3);
+/// Poll interval used while waiting for `0c45:7040` to appear.
+const BOOTROM_REOPEN_POLL: Duration = Duration::from_millis(250);
+/// Retry interval for erase-safe ISP `GET_REPORT` polling.
+const ISP_GET_RETRY_INTERVAL: Duration = Duration::from_millis(10);
+
+fn hid_api() -> Result<hidapi::HidApi, ProtocolError> {
+    hidapi::HidApi::new().map_err(|err| ProtocolError::Hid(err.to_string()))
+}
+
+fn is_runtime_config_interface(info: &hidapi::DeviceInfo) -> bool {
+    info.vendor_id() == VID_SONIX
+        && info.product_id() == PID_C989M
+        && platform::is_config_interface(info)
+}
+
+fn is_bootrom_interface(info: &hidapi::DeviceInfo) -> bool {
+    info.vendor_id() == VID_SONIX
+        && info.product_id() == PID_SONIX_BOOTROM
+        && info.interface_number() <= CONFIG_INTERFACE
+}
+
+/// Live USB HID transport using `hidapi` (`0c45:8006` runtime or `0c45:7040` BootROM `if00`).
+///
+/// Implements both the runtime [`DeviceTransport`] (`04 18` table protocol, refused while the
+/// MCU speaks Mask-ROM ISP) and the SONiX [`IspTransport`] (`SN32F248B` Mask-ROM ISP).
 pub struct HidapiTransport {
     device: hidapi::HidDevice,
     device_path: Option<String>,
+    mode: DeviceMode,
+    usb_bcd_device: Option<BcdVersion>,
     lock_path: PathBuf,
     lock_timeout: Duration,
+    lock_held: bool,
+    /// MCU is executing Mask-ROM ISP code (cold `0c45:7040` or hot in-place `bx 0x1FFF0301`).
+    isp_active: bool,
+    /// Kernel reported `ENODEV`/`EPIPE` on the current handle during ISP traffic.
+    handle_dropped: bool,
 }
 
 impl HidapiTransport {
-    /// Open the Cloud Nine C989M configuration interface (`if00`).
+    /// Open the Cloud Nine C989M runtime configuration interface (`0c45:8006` `if00`).
     pub fn open() -> Result<Self, ProtocolError> {
-        let api = hidapi::HidApi::new().map_err(|err| ProtocolError::Hid(err.to_string()))?;
-
-        let target = api.device_list().find(|info| {
-            info.vendor_id() == VID_SONIX
-                && info.product_id() == PID_C989M
-                && platform::is_config_interface(info)
-        });
-
-        let Some(info) = target else {
+        let api = hid_api()?;
+        let Some(info) = api
+            .device_list()
+            .find(|info| is_runtime_config_interface(info))
+        else {
             return Err(ProtocolError::DeviceNotFound);
         };
+        Self::open_from_info(&api, info, DeviceMode::Runtime)
+    }
 
+    /// Discover and open either runtime C989M (`0c45:8006` `if00`, verified 79-byte report
+    /// descriptor on Linux) or, if absent, cold-boot SONiX Mask-ROM ISP (`0c45:7040` `if00`).
+    pub fn discover() -> Result<Self, ProtocolError> {
+        let api = hid_api()?;
+        if let Some(info) = api
+            .device_list()
+            .find(|info| is_runtime_config_interface(info))
+        {
+            return Self::open_from_info(&api, info, DeviceMode::Runtime);
+        }
+        if let Some(info) = api.device_list().find(|info| is_bootrom_interface(info)) {
+            return Self::open_from_info(&api, info, DeviceMode::BootRomRecovery);
+        }
+        Err(ProtocolError::DeviceNotFound)
+    }
+
+    /// Open a handle for retrying Mask-ROM ISP after an `SR-10` hold (`0x07` withheld).
+    ///
+    /// Prefers `0c45:7040` (`if00`); otherwise reopens the `0c45:8006` `if00` node that remained
+    /// enumerated after the hot in-place `bx 0x1FFF0301` jump. The returned transport always
+    /// speaks ISP and refuses runtime `04 18` packets.
+    pub fn open_isp_session() -> Result<Self, ProtocolError> {
+        let api = hid_api()?;
+        let mut transport =
+            if let Some(info) = api.device_list().find(|info| is_bootrom_interface(info)) {
+                Self::open_from_info(&api, info, DeviceMode::BootRomRecovery)?
+            } else if let Some(info) = api
+                .device_list()
+                .find(|info| is_runtime_config_interface(info))
+            {
+                Self::open_from_info(&api, info, DeviceMode::Runtime)?
+            } else {
+                return Err(ProtocolError::DeviceNotFound);
+            };
+        transport.isp_active = true;
+        transport.usb_bcd_device = None;
+        Ok(transport)
+    }
+
+    fn open_from_info(
+        api: &hidapi::HidApi,
+        info: &hidapi::DeviceInfo,
+        mode: DeviceMode,
+    ) -> Result<Self, ProtocolError> {
         let device_path = info.path().to_str().ok().map(str::to_owned);
+        let rel = info.release_number();
+        let usb_bcd_device = (rel != 0 && mode == DeviceMode::Runtime).then_some(BcdVersion(rel));
         let device = info
-            .open_device(&api)
+            .open_device(api)
             .map_err(|err| map_hid_open_error(device_path.as_deref(), &err))?;
 
         Ok(Self {
             device,
             device_path,
+            mode,
+            usb_bcd_device,
             lock_path: HidLockGuard::default_lock_path(),
             lock_timeout: DEFAULT_LOCK_TIMEOUT,
+            lock_held: false,
+            isp_active: mode == DeviceMode::BootRomRecovery,
+            handle_dropped: false,
         })
+    }
+
+    /// Mark an outer transaction-spanning [`HidLockGuard`] as already held (`SR-11`) so inner
+    /// table calls do not re-lock or drop `c989mctl.lock`.
+    pub const fn with_held_lock(mut self, held: bool) -> Self {
+        self.lock_held = held;
+        self
+    }
+
+    /// Return the active USB attachment mode (`Runtime` `0c45:8006` vs `BootRomRecovery` `0c45:7040`).
+    pub const fn mode(&self) -> DeviceMode {
+        self.mode
+    }
+
+    /// `true` once the MCU is executing SONiX Mask-ROM ISP code on this handle.
+    pub const fn isp_active(&self) -> bool {
+        self.isp_active
+    }
+
+    /// Return the USB descriptor `bcdDevice` reported by `hidapi`, if present.
+    pub const fn usb_bcd_device(&self) -> Option<BcdVersion> {
+        self.usb_bcd_device
     }
 
     /// Return the OS device path, if known.
     pub fn device_path(&self) -> Option<&str> {
         self.device_path.as_deref()
     }
-}
 
-impl DeviceTransport for HidapiTransport {
-    fn send_feature(&mut self, data64: &[u8; PACKET_SIZE]) -> Result<(), ProtocolError> {
-        let mut buf = [0u8; PACKET_SIZE + 1];
-        buf[0] = 0x00;
-        buf[1..].copy_from_slice(data64);
-
-        self.device
-            .send_feature_report(&buf)
-            .map_err(|err| map_hid_io_error(&err))?;
-        std::thread::sleep(Duration::from_millis(PACKET_PACING_MS));
-        Ok(())
+    const fn runtime_allowed(&self) -> bool {
+        matches!(self.mode, DeviceMode::Runtime) && !self.isp_active
     }
 
-    fn get_feature(&mut self) -> Result<[u8; PACKET_SIZE], ProtocolError> {
+    fn send_raw_feature(&self, data64: &[u8; PACKET_SIZE]) -> Result<(), ProtocolError> {
         let mut buf = [0u8; PACKET_SIZE + 1];
-        buf[0] = 0x00;
+        buf[1..].copy_from_slice(data64);
+        self.device
+            .send_feature_report(&buf)
+            .map_err(|err| map_hid_io_error(&err))
+    }
 
+    fn get_raw_feature(&self) -> Result<[u8; PACKET_SIZE], ProtocolError> {
+        let mut buf = [0u8; PACKET_SIZE + 1];
         let read_len = self
             .device
             .get_feature_report(&mut buf)
             .map_err(|err| map_hid_io_error(&err))?;
-        std::thread::sleep(Duration::from_millis(PACKET_PACING_MS));
-
         if read_len < PACKET_SIZE + 1 {
             return Err(ProtocolError::Hid(format!(
                 "Short HID feature report: expected at least {} bytes, got {read_len}",
                 PACKET_SIZE + 1
             )));
         }
-
         let mut out = [0u8; PACKET_SIZE];
         out.copy_from_slice(&buf[1..=PACKET_SIZE]);
         Ok(out)
     }
 
+    fn current_path_present(&self, api: &hidapi::HidApi) -> bool {
+        self.device_path.as_deref().is_some_and(|path| {
+            api.device_list()
+                .any(|info| info.path().to_str().ok() == Some(path))
+        })
+    }
+}
+
+impl DeviceTransport for HidapiTransport {
+    fn send_feature(&mut self, data64: &[u8; PACKET_SIZE]) -> Result<(), ProtocolError> {
+        if !self.runtime_allowed() {
+            return Err(ProtocolError::BootRomModeUnsupported);
+        }
+        self.send_raw_feature(data64)?;
+        std::thread::sleep(Duration::from_millis(PACKET_PACING_MS));
+        Ok(())
+    }
+
+    fn get_feature(&mut self) -> Result<[u8; PACKET_SIZE], ProtocolError> {
+        if !self.runtime_allowed() {
+            return Err(ProtocolError::BootRomModeUnsupported);
+        }
+        let out = self.get_raw_feature();
+        std::thread::sleep(Duration::from_millis(PACKET_PACING_MS));
+        out
+    }
+
     fn begin_transaction(&mut self) -> Result<Option<HidLockGuard>, ProtocolError> {
-        let guard = HidLockGuard::acquire(&self.lock_path, self.lock_timeout)?;
-        Ok(Some(guard))
+        begin_locked_transaction(self.lock_held, &self.lock_path, self.lock_timeout)
+    }
+
+    fn mode(&self) -> DeviceMode {
+        if self.isp_active {
+            DeviceMode::BootRomRecovery
+        } else {
+            self.mode
+        }
+    }
+
+    fn usb_bcd_device(&self) -> Option<BcdVersion> {
+        self.usb_bcd_device
+    }
+}
+
+impl IspTransport for HidapiTransport {
+    fn initial_mode(&self) -> DeviceMode {
+        self.mode
+    }
+
+    fn send_isp_feature(
+        &mut self,
+        data64: &[u8; FIRMWARE_PAGE_SIZE],
+        post_delay: Duration,
+    ) -> Result<(), FirmwareError> {
+        if !self.isp_active {
+            // Only the C989 OEM Enter-ISP trigger may be sent to runtime firmware; never retried.
+            if data64[..OEM_ENTER_ISP_MAGIC.len()] != OEM_ENTER_ISP_MAGIC {
+                return Err(FirmwareError::IspTransfer(
+                    "Refusing ISP packet: MCU is not in Mask-ROM ISP mode".to_owned(),
+                ));
+            }
+            self.send_raw_feature(data64)
+                .map_err(|err| FirmwareError::IspTransfer(err.to_string()))?;
+            self.isp_active = true;
+        } else if let Err(err) = self.send_raw_feature(data64) {
+            if !matches!(err, ProtocolError::Disconnected(_)) {
+                return Err(FirmwareError::IspTransfer(err.to_string()));
+            }
+            // Kernel dropped the handle: reopen 0c45:7040 once and resend this packet.
+            self.handle_dropped = true;
+            self.reopen_bootrom_if_needed()?;
+            self.send_raw_feature(data64)
+                .map_err(|err| FirmwareError::IspTransfer(err.to_string()))?;
+        }
+        if !post_delay.is_zero() {
+            std::thread::sleep(post_delay);
+        }
+        Ok(())
+    }
+
+    fn get_isp_feature(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<[u8; FIRMWARE_PAGE_SIZE], FirmwareError> {
+        if !self.isp_active {
+            return Err(FirmwareError::IspTransfer(
+                "Refusing ISP GET_REPORT: MCU is not in Mask-ROM ISP mode".to_owned(),
+            ));
+        }
+        // Mass erase may stall EP0 for seconds: poll until `timeout` instead of failing fast.
+        let deadline = Instant::now() + timeout.max(ISP_GET_RETRY_INTERVAL);
+        loop {
+            let last_err = match self.get_raw_feature() {
+                Ok(out) => return Ok(out),
+                Err(err) => err,
+            };
+            if Instant::now() >= deadline {
+                return Err(FirmwareError::IspTransfer(format!(
+                    "ISP GET_REPORT timed out after {} ms: {last_err}",
+                    timeout.as_millis()
+                )));
+            }
+            std::thread::sleep(ISP_GET_RETRY_INTERVAL);
+        }
+    }
+
+    fn reopen_bootrom_if_needed(&mut self) -> Result<(), FirmwareError> {
+        let mut api = hid_api()?;
+        if !self.handle_dropped && self.current_path_present(&api) {
+            // Hot in-place `bx 0x1FFF0301`: same if00 node, no USB re-enumeration.
+            self.isp_active = true;
+            return Ok(());
+        }
+        let deadline = Instant::now() + BOOTROM_REOPEN_TIMEOUT;
+        loop {
+            if let Some(info) = api.device_list().find(|info| is_bootrom_interface(info)) {
+                let path = info.path().to_str().ok().map(str::to_owned);
+                let device = info
+                    .open_device(&api)
+                    .map_err(|err| map_hid_open_error(path.as_deref(), &err))?;
+                self.device = device;
+                self.device_path = path;
+                self.mode = DeviceMode::BootRomRecovery;
+                self.usb_bcd_device = None;
+                self.isp_active = true;
+                self.handle_dropped = false;
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(FirmwareError::IspTransfer(
+                    "0c45:8006 handle dropped and SONiX Mask-ROM 0c45:7040 did not enumerate"
+                        .to_owned(),
+                ));
+            }
+            std::thread::sleep(BOOTROM_REOPEN_POLL);
+            api.refresh_devices()
+                .map_err(|err| FirmwareError::IspTransfer(err.to_string()))?;
+        }
     }
 }
 
@@ -1132,6 +1619,10 @@ mod platform {
 enum MockSessionState {
     Idle,
     SessionOpen,
+    ReadingDeviceInfo {
+        next_chunk: usize,
+        running_sum: u16,
+    },
     Reading {
         table: TableId,
         next_chunk: usize,
@@ -1161,10 +1652,18 @@ pub struct MockHidTransport {
     state: MockSessionState,
     pending_reply: Option<[u8; PACKET_SIZE]>,
     staging: Vec<u8>,
+    device_info: [u8; PACKET_SIZE * 2],
+    usb_bcd: Option<BcdVersion>,
+    mode: DeviceMode,
+    lock_file: Option<(PathBuf, Duration)>,
+    lock_held: bool,
+    transactions: usize,
 }
 
 impl MockHidTransport {
     /// Create a mock HID transport preloaded with the given table contents.
+    ///
+    /// Serves `04 05` Device Info for `0c45:8006` firmware `v1.82` (`BCD 0x0182`) by default.
     pub const fn new(initial: DeviceTables) -> Self {
         Self {
             tables: initial,
@@ -1178,7 +1677,48 @@ impl MockHidTransport {
             state: MockSessionState::Idle,
             pending_reply: None,
             staging: Vec::new(),
+            device_info: default_device_info_block(),
+            usb_bcd: None,
+            mode: DeviceMode::Runtime,
+            lock_file: None,
+            lock_held: false,
+            transactions: 0,
         }
+    }
+
+    /// Replace the `128 B` `04 05` Device Info block (`0x9000..0x907F`) served by the mock.
+    pub const fn with_device_info(mut self, block: [u8; PACKET_SIZE * 2]) -> Self {
+        self.device_info = block;
+        self
+    }
+
+    /// Simulate the OS-reported USB descriptor `bcdDevice`.
+    pub const fn with_usb_bcd_device(mut self, bcd: Option<BcdVersion>) -> Self {
+        self.usb_bcd = bcd;
+        self
+    }
+
+    /// Simulate the attachment mode (`BootRomRecovery` makes every runtime call fail).
+    pub const fn with_mode(mut self, mode: DeviceMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    /// Acquire a real advisory [`HidLockGuard`] on `path` for every transaction (lock tests).
+    pub fn with_lock_file(mut self, path: impl Into<PathBuf>, timeout: Duration) -> Self {
+        self.lock_file = Some((path.into(), timeout));
+        self
+    }
+
+    /// Mark an outer transaction-spanning lock as held so per-transaction locking is skipped.
+    pub const fn with_held_lock(mut self, held: bool) -> Self {
+        self.lock_held = held;
+        self
+    }
+
+    /// Number of `begin_transaction` calls observed so far.
+    pub const fn transactions(&self) -> usize {
+        self.transactions
     }
 
     /// Configure whether the next `04 18` session open returns a stale `ff` reply first.
@@ -1262,6 +1802,19 @@ impl MockHidTransport {
                 self.state = MockSessionState::Idle;
                 self.pending_reply = Some(cmd_packet(&[0x04, 0x02, 0x00, 0x01, lo, hi]));
             }
+            MockSessionState::ReadingDeviceInfo {
+                next_chunk,
+                running_sum,
+            } if next_chunk == usize::from(DEVICE_INFO_CHUNKS) => {
+                let sum = if self.corrupt_checksum {
+                    running_sum ^ 0xFFFF
+                } else {
+                    running_sum
+                };
+                let [lo, hi] = sum.to_le_bytes();
+                self.state = MockSessionState::Idle;
+                self.pending_reply = Some(cmd_packet(&[0x04, 0x02, 0x00, 0x01, lo, hi]));
+            }
             MockSessionState::Writing {
                 table,
                 received_chunks,
@@ -1279,6 +1832,7 @@ impl MockHidTransport {
             }
             MockSessionState::Idle
             | MockSessionState::SessionOpen
+            | MockSessionState::ReadingDeviceInfo { .. }
             | MockSessionState::Reading { .. }
             | MockSessionState::Writing { .. }
             | MockSessionState::WriteVerified { .. } => {
@@ -1312,6 +1866,20 @@ impl MockHidTransport {
         if self.state != MockSessionState::SessionOpen {
             self.state = MockSessionState::Idle;
             self.pending_reply = Some(cmd_packet(&[0x04, op, 0x00, 0xFF]));
+            return;
+        }
+
+        if op == OP_READ_DEVICE_INFO {
+            if req_chunks != DEVICE_INFO_CHUNKS || self.read_nack {
+                self.state = MockSessionState::Idle;
+                self.pending_reply = Some(cmd_packet(&[0x04, op, 0x00, 0xFF]));
+            } else {
+                self.state = MockSessionState::ReadingDeviceInfo {
+                    next_chunk: 0,
+                    running_sum: 0,
+                };
+                self.pending_reply = None;
+            }
             return;
         }
 
@@ -1350,6 +1918,9 @@ impl MockHidTransport {
 
 impl DeviceTransport for MockHidTransport {
     fn send_feature(&mut self, data64: &[u8; PACKET_SIZE]) -> Result<(), ProtocolError> {
+        if self.mode == DeviceMode::BootRomRecovery {
+            return Err(ProtocolError::BootRomModeUnsupported);
+        }
         // While receiving raw 64-byte write chunks, do not interpret payload bytes as commands.
         if let MockSessionState::Writing {
             table,
@@ -1385,7 +1956,24 @@ impl DeviceTransport for MockHidTransport {
     }
 
     fn get_feature(&mut self) -> Result<[u8; PACKET_SIZE], ProtocolError> {
+        if self.mode == DeviceMode::BootRomRecovery {
+            return Err(ProtocolError::BootRomModeUnsupported);
+        }
         if let Some(pkt) = self.pending_reply.take() {
+            return Ok(pkt);
+        }
+
+        if let MockSessionState::ReadingDeviceInfo {
+            next_chunk,
+            running_sum,
+        } = &mut self.state
+            && *next_chunk < usize::from(DEVICE_INFO_CHUNKS)
+        {
+            let start = *next_chunk * PACKET_SIZE;
+            let mut pkt = [0u8; PACKET_SIZE];
+            pkt.copy_from_slice(&self.device_info[start..start + PACKET_SIZE]);
+            *running_sum = running_sum.wrapping_add(checksum16(&pkt));
+            *next_chunk += 1;
             return Ok(pkt);
         }
 
@@ -1414,6 +2002,22 @@ impl DeviceTransport for MockHidTransport {
         Err(ProtocolError::Hid(
             "MockHidTransport: get_feature called with no pending response".to_owned(),
         ))
+    }
+
+    fn begin_transaction(&mut self) -> Result<Option<HidLockGuard>, ProtocolError> {
+        self.transactions += 1;
+        match &self.lock_file {
+            Some((path, timeout)) => begin_locked_transaction(self.lock_held, path, *timeout),
+            None => Ok(None),
+        }
+    }
+
+    fn mode(&self) -> DeviceMode {
+        self.mode
+    }
+
+    fn usb_bcd_device(&self) -> Option<BcdVersion> {
+        self.usb_bcd
     }
 }
 
@@ -1996,5 +2600,201 @@ mod tests {
         ));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_device_info_04_05_parses_v1_82_and_bcd_formats_cleanly() {
+        assert_eq!(BcdVersion::V1_82.raw(), 0x0182);
+        assert_eq!(BcdVersion::V1_82.to_string(), "1.82");
+        assert_eq!(BcdVersion::new(0x0105).to_string(), "1.05");
+
+        let mut dev = SonixDevice::new(MockHidTransport::new(DeviceTables::demo_baseline()));
+        let info = dev.read_device_info().unwrap();
+        assert_eq!(info.header, DEVICE_INFO_HEADER);
+        assert_eq!(info.vid, VID_SONIX);
+        assert_eq!(info.pid, PID_C989M);
+        assert_eq!(info.bcd_version, BcdVersion::V1_82);
+        assert!(info.is_c989m_identity());
+        assert_eq!(info.usb_bcd_matches(), None);
+    }
+
+    #[test]
+    fn device_info_04_05_nack_checksum_bad_header_and_usb_bcd_fallback() {
+        // Matching and mismatching USB bcdDevice cross-checks
+        let mut dev_match = SonixDevice::new(
+            MockHidTransport::new(DeviceTables::demo_baseline())
+                .with_usb_bcd_device(Some(BcdVersion::V1_82)),
+        );
+        let info = dev_match.read_device_info().unwrap();
+        assert_eq!(info.usb_bcd_matches(), Some(true));
+
+        let mut dev_mismatch = SonixDevice::new(
+            MockHidTransport::new(DeviceTables::demo_baseline())
+                .with_usb_bcd_device(Some(BcdVersion::new(0x0180))),
+        );
+        assert_eq!(
+            dev_mismatch.read_device_info().unwrap().usb_bcd_matches(),
+            Some(false)
+        );
+
+        // Sibling PID 0x8009 is recognized as C989M identity, foreign PID is not
+        let mut alt_block = default_device_info_block();
+        alt_block[6..8].copy_from_slice(&PID_C989M_ALT.to_le_bytes());
+        let mut dev_alt = SonixDevice::new(
+            MockHidTransport::new(DeviceTables::blank_valid()).with_device_info(alt_block),
+        );
+        let alt_info = dev_alt.read_device_info().unwrap();
+        assert!(alt_info.is_c989m_identity());
+
+        let mut foreign_block = default_device_info_block();
+        foreign_block[6..8].copy_from_slice(&PID_SONIX_BOOTROM.to_le_bytes());
+        let mut dev_foreign = SonixDevice::new(
+            MockHidTransport::new(DeviceTables::blank_valid()).with_device_info(foreign_block),
+        );
+        assert!(!dev_foreign.read_device_info().unwrap().is_c989m_identity());
+
+        // 04 05 NACK -> InvalidDeviceInfo, but query_firmware_version falls back to USB bcdDevice
+        let mut dev_nack = SonixDevice::new(
+            MockHidTransport::new(DeviceTables::blank_valid())
+                .with_read_nack(true)
+                .with_usb_bcd_device(Some(BcdVersion::V1_82)),
+        );
+        assert!(matches!(
+            dev_nack.read_device_info(),
+            Err(ProtocolError::InvalidDeviceInfo(_))
+        ));
+        assert_eq!(
+            dev_nack.query_firmware_version().unwrap(),
+            BcdVersion::V1_82
+        );
+
+        // Without USB bcdDevice fallback, query_firmware_version surfaces InvalidDeviceInfo
+        let mut dev_nack_no_usb = SonixDevice::new(
+            MockHidTransport::new(DeviceTables::blank_valid()).with_read_nack(true),
+        );
+        assert!(matches!(
+            dev_nack_no_usb.query_firmware_version(),
+            Err(ProtocolError::InvalidDeviceInfo(_))
+        ));
+
+        // 04 02 checksum mismatch on 04 05 -> InvalidDeviceInfo
+        let mut dev_bad_csum = SonixDevice::new(
+            MockHidTransport::new(DeviceTables::blank_valid()).with_corrupt_checksum(true),
+        );
+        assert!(matches!(
+            dev_bad_csum.read_device_info(),
+            Err(ProtocolError::InvalidDeviceInfo(msg)) if msg.contains("checksum mismatch")
+        ));
+
+        // Bad 04 05 header (!= 40 30 00 00) -> InvalidDeviceInfo
+        let mut bad_hdr = default_device_info_block();
+        bad_hdr[0] = 0x00;
+        let mut dev_bad_hdr = SonixDevice::new(
+            MockHidTransport::new(DeviceTables::blank_valid()).with_device_info(bad_hdr),
+        );
+        assert!(matches!(
+            dev_bad_hdr.read_device_info(),
+            Err(ProtocolError::InvalidDeviceInfo(msg)) if msg.contains("header")
+        ));
+    }
+
+    #[test]
+    fn bootrom_recovery_mode_rejects_all_runtime_04_18_operations_with_zero_io() {
+        let mut dev = SonixDevice::new(
+            MockHidTransport::new(DeviceTables::demo_baseline())
+                .with_mode(DeviceMode::BootRomRecovery),
+        );
+        assert!(matches!(
+            dev.read_device_info(),
+            Err(ProtocolError::BootRomModeUnsupported)
+        ));
+        assert!(matches!(
+            dev.query_firmware_version(),
+            Err(ProtocolError::BootRomModeUnsupported)
+        ));
+        assert!(matches!(
+            dev.read_table(TableId::Wheel),
+            Err(ProtocolError::BootRomModeUnsupported)
+        ));
+        assert!(matches!(
+            dev.write_table(TableId::Wheel, DeviceTables::demo_baseline().wheel(), true),
+            Err(ProtocolError::BootRomModeUnsupported)
+        ));
+        assert_eq!(dev.transport().transactions(), 0);
+        assert_eq!(dev.transport().commit_count(), 0);
+    }
+
+    #[test]
+    fn transaction_spanning_hid_lock_guard_and_c989m_lock_held_env_prevent_deadlock() {
+        let lock_path = std::env::temp_dir().join(format!(
+            "c989m-core-spanning-lock-{}.lock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&lock_path);
+
+        // Parse rules for C989M_LOCK_HELD
+        assert!(lock_held_env_value(Some("1")));
+        assert!(lock_held_env_value(Some(" 1\n")));
+        assert!(!lock_held_env_value(Some("0")));
+        assert!(!lock_held_env_value(Some("true")));
+        assert!(!lock_held_env_value(Some("")));
+        assert!(!lock_held_env_value(None));
+
+        // Acquire outer transaction-spanning lock (Stage 2 of SR-11).
+        let outer = HidLockGuard::acquire(&lock_path, Duration::from_millis(200)).unwrap();
+
+        // Concurrent unlocked transport is blocked by the outer flock.
+        let mut contender = SonixDevice::new(
+            MockHidTransport::new(DeviceTables::demo_baseline())
+                .with_lock_file(&lock_path, Duration::from_millis(60)),
+        );
+        assert!(matches!(
+            contender.read_table(TableId::Settings),
+            Err(ProtocolError::LockTimeout(_))
+        ));
+
+        // Inner backup & post-reboot restore transports with `.with_held_lock(true)` run cleanly
+        // without deadlocking AND without dropping the outer flock!
+        let mut inner_backup = SonixDevice::new(
+            MockHidTransport::new(DeviceTables::demo_baseline())
+                .with_lock_file(&lock_path, Duration::from_millis(60))
+                .with_held_lock(true),
+        );
+        let snap = inner_backup.read_all().unwrap();
+        assert_eq!(inner_backup.transport().transactions(), 5);
+
+        let mut inner_restore = SonixDevice::new(
+            MockHidTransport::new(DeviceTables::blank_valid())
+                .with_lock_file(&lock_path, Duration::from_millis(60))
+                .with_held_lock(true),
+        );
+        inner_restore
+            .write_table(TableId::Wheel, snap.wheel(), true)
+            .unwrap();
+        assert_eq!(
+            inner_restore.read_device_info().unwrap().bcd_version,
+            BcdVersion::V1_82
+        );
+
+        // C989M_LOCK_HELD=1 also bypasses per-call flock acquisition when outer wrapper holds lock.
+        let env_guard = begin_locked_transaction_with_env(
+            false,
+            Some("1"),
+            &lock_path,
+            Duration::from_millis(60),
+        )
+        .unwrap();
+        assert!(env_guard.is_none());
+
+        // Verify outer flock remained continuously held across every inner call!
+        assert!(matches!(
+            HidLockGuard::acquire(&lock_path, Duration::from_millis(60)),
+            Err(ProtocolError::LockTimeout(_))
+        ));
+
+        drop(outer);
+        let after = HidLockGuard::acquire(&lock_path, Duration::from_millis(200)).unwrap();
+        drop(after);
+        let _ = std::fs::remove_file(&lock_path);
     }
 }

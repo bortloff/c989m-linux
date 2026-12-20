@@ -14,8 +14,8 @@ use egui::{
 };
 
 use crate::state::{
-    self, AppEffect, AppState, BusyProgress, ConnectionMode, KeyLayer, NavTab, Toast, ToastTone,
-    UiAction,
+    self, AppEffect, AppState, BusyProgress, ConnectionMode, FirmwareFlashState, FirmwareInfo,
+    KeyLayer, NavTab, Toast, ToastTone, UiAction,
 };
 use crate::theme::{self, IconKind};
 use crate::views;
@@ -96,6 +96,10 @@ impl C989mApp {
                     .spawn_export_profile_dialog(format, default_name),
                 AppEffect::OpenBackupDirDialog => self.worker.spawn_backup_dir_dialog(),
                 AppEffect::OpenRestoreSourceDialog => self.worker.spawn_restore_source_dialog(),
+                AppEffect::OpenFirmwareFileDialog => self.worker.spawn_firmware_file_dialog(),
+                AppEffect::OpenFirmwareRestoreDirDialog => {
+                    self.worker.spawn_firmware_restore_dir_dialog();
+                }
                 AppEffect::CopyToClipboard(text) => ctx.copy_text(text),
             }
         }
@@ -117,8 +121,16 @@ impl C989mApp {
     }
 
     fn handle_shortcuts(&self, ctx: &egui::Context, actions: &mut Vec<UiAction>) {
+        // SR-11: Ignore Ctrl+Z and Esc completely while firmware programming is running.
+        if self.state.firmware_flash.is_running() {
+            return;
+        }
+
         let wants_kb = ctx.wants_keyboard_input();
-        let modal_open = self.state.show_apply_modal || self.state.show_setup_modal;
+        let modal_open = self.state.show_apply_modal
+            || self.state.show_setup_modal
+            || self.state.firmware_flash.is_modal_open()
+            || self.state.show_license_modal;
 
         let (pressed_undo, pressed_esc) = ctx.input(|i| {
             let undo = !wants_kb
@@ -135,7 +147,11 @@ impl C989mApp {
         }
 
         if pressed_esc {
-            if self.state.show_apply_modal {
+            if self.state.firmware_flash.is_modal_open() {
+                actions.push(UiAction::CloseFirmwareModal);
+            } else if self.state.show_license_modal {
+                actions.push(UiAction::SetShowLicenseModal(false));
+            } else if self.state.show_apply_modal {
                 if !self.state.is_busy() {
                     actions.push(UiAction::CloseApplyModal);
                 }
@@ -186,6 +202,7 @@ impl C989mApp {
                     );
 
                     // Top / Fn segmented toggle on Profiles & Layout tabs
+                    let fw_running = self.state.firmware_flash.is_running();
                     if matches!(self.state.active_tab, NavTab::Profiles | NavTab::Layout) {
                         ui.add_space(if compact { 2.0 } else { 6.0 });
                         let top_label = if compact {
@@ -194,16 +211,19 @@ impl C989mApp {
                             KeyLayer::Top.label()
                         };
                         let fn_label = if compact { "Fn" } else { KeyLayer::Fn.label() };
-                        if let Some(layer) = chrome::segmented_toggle(
-                            ui,
-                            self.state.active_layer,
-                            &[
-                                (KeyLayer::Top, top_label, theme::ACCENT_CYAN),
-                                (KeyLayer::Fn, fn_label, theme::ACCENT_MAGENTA),
-                            ],
-                        ) {
-                            actions.push(UiAction::SelectLayer(layer));
-                        }
+                        ui.add_enabled_ui(!fw_running, |ui| {
+                            if let Some(layer) = chrome::segmented_toggle(
+                                ui,
+                                self.state.active_layer,
+                                &[
+                                    (KeyLayer::Top, top_label, theme::ACCENT_CYAN),
+                                    (KeyLayer::Fn, fn_label, theme::ACCENT_MAGENTA),
+                                ],
+                            ) && !fw_running
+                            {
+                                actions.push(UiAction::SelectLayer(layer));
+                            }
+                        });
                     }
 
                     // Right-aligned hardware status & mutation actions
@@ -224,12 +244,17 @@ impl C989mApp {
         ui.spacing_mut().item_spacing.x = if compact { 6.0 } else { 8.0 };
 
         let has_changes = self.state.cached_diff.has_changes();
-        let is_busy = self.state.is_busy();
+        let fw_running = self.state.firmware_flash.is_running();
+        let is_busy = self.state.is_busy() || fw_running;
         let can_apply = has_changes && !is_busy && self.state.is_connected();
 
         // Primary Apply / Review & Apply CTA
         let apply_label = primary_apply_label(&self.state, compact);
-        let apply_tooltip = if !self.state.is_connected() {
+        let apply_tooltip = if fw_running {
+            "Locked while firmware programming is running"
+        } else if self.state.connection == ConnectionMode::BootRomRecovery {
+            "Recover keyboard firmware in System before flashing runtime tables"
+        } else if !self.state.is_connected() {
             "Connect to live hardware or switch to Demo Mode before flashing"
         } else if self.state.connection == ConnectionMode::Demo {
             "Simulate applying changed tables in Demo Mode (nothing is written to hardware)"
@@ -288,9 +313,10 @@ impl C989mApp {
                 let suffix = if count == 1 { "" } else { "s" };
                 format!("Pending: {count} table{suffix}")
             };
-            if chrome::status_badge(ui, &label, BadgeTone::Magenta, true)
+            if chrome::status_badge(ui, &label, BadgeTone::Magenta, !fw_running)
                 .on_hover_text("Click to review staged changes")
                 .clicked()
+                && !fw_running
             {
                 actions.push(UiAction::OpenApplyModal);
             }
@@ -299,6 +325,7 @@ impl C989mApp {
         // Clickable Hardware Status Pill -> opens Setup Modal
         let (status_label, status_tone) = hardware_status_pill(
             self.state.connection,
+            self.state.firmware_info.as_ref(),
             self.state.diagnostics.as_ref(),
             self.state.live_fallback_error,
             ultra_compact,
@@ -307,9 +334,10 @@ impl C989mApp {
             || "Click to open Linux Setup Checklist".to_owned(),
             |detail| format!("{detail}\nClick to open Linux Setup Checklist"),
         );
-        if chrome::status_badge(ui, status_label, status_tone, true)
+        if chrome::status_badge(ui, &status_label, status_tone, !fw_running)
             .on_hover_text(tooltip)
             .clicked()
+            && !fw_running
         {
             actions.push(UiAction::OpenSetupModal);
         }
@@ -336,6 +364,7 @@ impl C989mApp {
     }
 
     fn show_nav_rail(&self, ctx: &egui::Context, actions: &mut Vec<UiAction>) {
+        let fw_running = self.state.firmware_flash.is_running();
         let frame = Frame::NONE
             .fill(theme::BG_PANEL)
             .inner_margin(Margin::symmetric(6, 10));
@@ -352,6 +381,11 @@ impl C989mApp {
                     Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
                 );
 
+                // SR-11: Lock nav rail tab switching while firmware programming is active.
+                if fw_running {
+                    ui.disable();
+                }
+
                 ui.vertical_centered(|ui| {
                     ui.spacing_mut().item_spacing.y = 8.0;
 
@@ -366,6 +400,7 @@ impl C989mApp {
                             self.state.active_tab == tab,
                         )
                         .clicked()
+                            && !fw_running
                         {
                             actions.push(UiAction::SelectTab(tab));
                         }
@@ -382,6 +417,7 @@ impl C989mApp {
                         self.state.active_tab == NavTab::System,
                     )
                     .clicked()
+                        && !fw_running
                     {
                         actions.push(UiAction::SelectTab(NavTab::System));
                     }
@@ -423,6 +459,11 @@ impl C989mApp {
 impl eframe::App for C989mApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_worker_events(ctx);
+
+        // SR-11: Intercept window close while firmware programming is running.
+        if ctx.input(|i| i.viewport().close_requested()) && self.state.handle_close_request() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
 
         if let Some(driver) = &mut self.screenshot {
             driver.before_frame(ctx, &mut self.state);
@@ -500,27 +541,56 @@ const fn nav_tab_icon(tab: NavTab) -> IconKind {
 
 fn hardware_status_pill(
     mode: ConnectionMode,
+    firmware_info: Option<&FirmwareInfo>,
     diagnostics: Option<&HostDiagnostics>,
     live_fallback_error: bool,
     compact: bool,
-) -> (&'static str, BadgeTone) {
+) -> (String, BadgeTone) {
     match mode {
         ConnectionMode::Connecting => (
-            if compact { "Sync..." } else { "Connecting..." },
+            if compact {
+                "Sync...".to_owned()
+            } else {
+                "Connecting...".to_owned()
+            },
             BadgeTone::Cyan,
+        ),
+        ConnectionMode::BootRomRecovery => (
+            if compact {
+                "BootROM".to_owned()
+            } else {
+                "BootROM Recovery · 0c45:7040".to_owned()
+            },
+            BadgeTone::Warn,
         ),
         ConnectionMode::Live => {
             if diagnostics.is_some_and(HostDiagnostics::needs_setup) {
                 (
                     if compact {
-                        "Attention"
+                        "Attention".to_owned()
                     } else {
-                        "Live · Attention"
+                        "Live · Attention".to_owned()
                     },
                     BadgeTone::Warn,
                 )
+            } else if let Some(fw) = firmware_info {
+                (
+                    if compact {
+                        format!("v{}", fw.bcd_version)
+                    } else {
+                        format!("Connected · v{}", fw.bcd_version)
+                    },
+                    BadgeTone::Ok,
+                )
             } else {
-                (if compact { "Live" } else { "Live · Ready" }, BadgeTone::Ok)
+                (
+                    if compact {
+                        "Live".to_owned()
+                    } else {
+                        "Live · Ready".to_owned()
+                    },
+                    BadgeTone::Ok,
+                )
             }
         }
         ConnectionMode::Demo => {
@@ -528,18 +598,29 @@ fn hardware_status_pill(
             if needs_attention {
                 (
                     if compact {
-                        "Attention"
+                        "Attention".to_owned()
                     } else {
-                        "Demo · Attention"
+                        "Demo · Attention".to_owned()
                     },
                     BadgeTone::Warn,
                 )
             } else {
-                (if compact { "Demo" } else { "Demo Mode" }, BadgeTone::Cyan)
+                (
+                    if compact {
+                        "Demo".to_owned()
+                    } else {
+                        "Demo Mode".to_owned()
+                    },
+                    BadgeTone::Cyan,
+                )
             }
         }
         ConnectionMode::Disconnected => (
-            if compact { "Offline" } else { "Disconnected" },
+            if compact {
+                "Offline".to_owned()
+            } else {
+                "Disconnected".to_owned()
+            },
             BadgeTone::Error,
         ),
     }
@@ -686,7 +767,7 @@ fn show_toast_card(ui: &mut Ui, toast: &Toast) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Deterministic `--screenshot-dir` Capture Driver (8 PNG states)
+// Deterministic `--screenshot-dir` Capture Driver (9 PNG states)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -698,11 +779,12 @@ enum ScreenshotStep {
     Probe,
     System,
     ApplyModal,
+    FirmwareModal,
     SetupModal,
 }
 
 impl ScreenshotStep {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::Profiles,
         Self::Layout,
         Self::Lighting,
@@ -710,6 +792,7 @@ impl ScreenshotStep {
         Self::Probe,
         Self::System,
         Self::ApplyModal,
+        Self::FirmwareModal,
         Self::SetupModal,
     ];
 
@@ -722,6 +805,7 @@ impl ScreenshotStep {
             Self::Probe => NavTab::Probe.slug(),
             Self::System => NavTab::System.slug(),
             Self::ApplyModal => "apply_modal",
+            Self::FirmwareModal => "firmware_modal",
             Self::SetupModal => "setup_modal",
         }
     }
@@ -731,61 +815,60 @@ impl ScreenshotStep {
         state.busy = None;
         state.pending_restore_preview = None;
         state.skip_apply_confirm = false;
+        state.show_apply_modal = false;
+        state.show_setup_modal = false;
+        state.show_license_modal = false;
+        state.staged_firmware = None;
+        state.firmware_preserve_config = true;
+        state.firmware_restore_dir = None;
+        state.firmware_flash = FirmwareFlashState::Idle;
+        state.connection = ConnectionMode::Demo;
+        state.connection_detail = Some("Offline Demo Mode".to_owned());
+        state.firmware_info = Some(FirmwareInfo::demo_v1_82());
 
         match self {
             Self::Profiles => {
                 state.reset_to_clean_demo();
                 state.active_tab = NavTab::Profiles;
                 state.active_layer = KeyLayer::Top;
-                state.show_apply_modal = false;
-                state.show_setup_modal = false;
             }
             Self::Layout => {
                 state.reset_to_clean_demo();
                 state.active_tab = NavTab::Layout;
                 state.active_layer = KeyLayer::Top;
                 state.selected_key_slot = KeySlot::new(17).ok();
-                state.show_apply_modal = false;
-                state.show_setup_modal = false;
             }
             Self::Lighting => {
                 state.stage_screenshot_lighting();
                 state.active_tab = NavTab::Lighting;
-                state.show_apply_modal = false;
-                state.show_setup_modal = false;
             }
             Self::Wheel => {
                 state.reset_to_clean_demo();
                 state.active_tab = NavTab::Wheel;
                 state.selected_wheel_slot = WheelSlotIndex::default();
-                state.show_apply_modal = false;
-                state.show_setup_modal = false;
             }
             Self::Probe => {
                 state.reset_to_clean_demo();
                 state.active_tab = NavTab::Probe;
                 state.probe_group = ProbeGroup::Numpad;
                 state.probe_batch_index = 0;
-                state.show_apply_modal = false;
-                state.show_setup_modal = false;
             }
             Self::System => {
                 state.reset_to_clean_demo();
                 state.active_tab = NavTab::System;
-                state.show_apply_modal = false;
-                state.show_setup_modal = false;
             }
             Self::ApplyModal => {
                 state.stage_screenshot_apply_modal();
                 state.active_tab = NavTab::Layout;
                 state.active_layer = KeyLayer::Top;
                 state.show_apply_modal = true;
-                state.show_setup_modal = false;
+            }
+            Self::FirmwareModal => {
+                state.stage_screenshot_firmware_modal();
             }
             Self::SetupModal => {
                 state.reset_to_clean_demo();
                 state.active_tab = NavTab::Layout;
-                state.show_apply_modal = false;
                 state.show_setup_modal = true;
             }
         }
@@ -834,9 +917,12 @@ impl ScreenshotDriver {
             }
             ScreenshotPhase::WaitingForImage => {
                 let captured = ctx.input(|i| {
-                    i.events.iter().find_map(|ev| match ev {
-                        egui::Event::Screenshot { image, .. } => Some(std::sync::Arc::clone(image)),
-                        _ => None,
+                    i.events.iter().find_map(|ev| {
+                        if let egui::Event::Screenshot { image, .. } = ev {
+                            Some(std::sync::Arc::clone(image))
+                        } else {
+                            None
+                        }
                     })
                 });
                 if let Some(image) = captured {
@@ -967,6 +1053,7 @@ mod tests {
         use c989m_core::CheckStatus;
 
         let ready = HostDiagnostics {
+            usb_mode: c989m_core::UsbPresence::Runtime8006,
             usb_present: CheckStatus::Ok,
             hidraw_access: CheckStatus::Ok,
             hid_bpf_patch: CheckStatus::Ok,
@@ -978,29 +1065,89 @@ mod tests {
             ..ready.clone()
         };
 
+        let fw = FirmwareInfo::demo_v1_82();
+
+        // Live runtime with firmware_info -> green Connected · v1.82
+        assert_eq!(
+            hardware_status_pill(ConnectionMode::Live, Some(&fw), Some(&ready), false, false),
+            ("Connected · v1.82".to_owned(), BadgeTone::Ok)
+        );
+        // BootROM Recovery -> amber BootROM Recovery · 0c45:7040
+        assert_eq!(
+            hardware_status_pill(ConnectionMode::BootRomRecovery, None, None, false, false),
+            ("BootROM Recovery · 0c45:7040".to_owned(), BadgeTone::Warn)
+        );
+
         // Clean explicit Demo Mode with ready diagnostics -> cyan Demo Mode
         assert_eq!(
-            hardware_status_pill(ConnectionMode::Demo, Some(&ready), false, false),
-            ("Demo Mode", BadgeTone::Cyan)
+            hardware_status_pill(ConnectionMode::Demo, Some(&fw), Some(&ready), false, false),
+            ("Demo Mode".to_owned(), BadgeTone::Cyan)
         );
         // Demo Mode with non-ready diagnostics -> amber Demo · Attention
         assert_eq!(
-            hardware_status_pill(ConnectionMode::Demo, Some(&bpf_warn), false, false),
-            ("Demo · Attention", BadgeTone::Warn)
+            hardware_status_pill(
+                ConnectionMode::Demo,
+                Some(&fw),
+                Some(&bpf_warn),
+                false,
+                false
+            ),
+            ("Demo · Attention".to_owned(), BadgeTone::Warn)
         );
         // Demo Mode after a live-connect fallback error -> amber Demo · Attention even if diagnostics ready
         assert_eq!(
-            hardware_status_pill(ConnectionMode::Demo, Some(&ready), true, false),
-            ("Demo · Attention", BadgeTone::Warn)
+            hardware_status_pill(ConnectionMode::Demo, Some(&fw), Some(&ready), true, false),
+            ("Demo · Attention".to_owned(), BadgeTone::Warn)
         );
     }
 
     #[test]
-    fn screenshot_step_always_forces_skip_apply_confirm_false() {
+    fn screenshot_step_always_forces_skip_apply_confirm_false_and_covers_all_9_frames() {
+        assert_eq!(ScreenshotStep::ALL.len(), 9);
+        let slugs: Vec<&str> = ScreenshotStep::ALL.iter().map(|s| s.slug()).collect();
+        assert_eq!(
+            slugs,
+            vec![
+                "profiles",
+                "layout",
+                "lighting",
+                "wheel",
+                "probe",
+                "system",
+                "apply_modal",
+                "firmware_modal",
+                "setup_modal",
+            ]
+        );
+
         let mut state = AppState::new_demo();
         state.skip_apply_confirm = true;
         ScreenshotStep::ApplyModal.apply_state(&mut state);
         assert!(!state.skip_apply_confirm);
         assert!(state.show_apply_modal);
+
+        ScreenshotStep::FirmwareModal.apply_state(&mut state);
+        assert!(!state.show_apply_modal);
+        assert_eq!(state.active_tab, NavTab::System);
+        assert!(matches!(
+            state.firmware_flash,
+            FirmwareFlashState::Confirming
+        ));
+        let staged = state.staged_firmware.as_ref().expect("staged firmware");
+        assert!(staged.inspection.valid);
+        assert_eq!(
+            staged.inspection.bcd_version,
+            Some(c989m_core::BcdVersion::V1_82)
+        );
+        assert_eq!(staged.inspection.halfword_checksum16, 0x7855);
+        assert_eq!(
+            staged.inspection.sha256,
+            "f1ab212de3f3bce2be603497ca47c53b86570f7f9e8122940cd10ee11f320c1d"
+        );
+
+        // Next frame (SetupModal) must cleanly clear FirmwareModal so modals never stack
+        ScreenshotStep::SetupModal.apply_state(&mut state);
+        assert!(!state.firmware_flash.is_modal_open());
+        assert!(state.show_setup_modal);
     }
 }

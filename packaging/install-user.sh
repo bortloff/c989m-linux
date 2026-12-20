@@ -410,20 +410,49 @@ check_path() {
     echo "       Add to your shell profile: export PATH=\"${dir}:\$PATH\""
 }
 
+udev_rule_lacks_7040() {
+    local rule_file="$1"
+    local line stripped has_8006=0 has_7040=0
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        stripped="${line#"${line%%[![:space:]]*}"}"
+        [[ -z "$stripped" || "$stripped" == \#* ]] && continue
+        if [[ "${stripped,,}" == *8006* ]]; then
+            has_8006=1
+        fi
+        if [[ "${stripped,,}" == *7040* ]]; then
+            has_7040=1
+        fi
+    done < "$rule_file"
+    [[ "$has_8006" -eq 1 && "$has_7040" -eq 0 ]]
+}
+
 run_diagnostics() {
     echo ""
     echo "OS integration diagnostics (read-only):"
 
-    # 1. Check udev rule for non-root hidraw access
+    # 1. Check udev rule for non-root hidraw access (runtime 0c45:8006 + BootROM 0c45:7040)
     local udev_etc="${C989M_UDEV_ETC_DIR:-/etc/udev/rules.d}/70-c989m.rules"
     local udev_lib="${C989M_UDEV_LIB_DIR:-/usr/lib/udev/rules.d}/70-c989m.rules"
+    local udev_active=""
     if [[ -f "$udev_etc" ]]; then
-        echo "[ok] udev rule installed: ${udev_etc}"
+        udev_active="$udev_etc"
     elif [[ -f "$udev_lib" ]]; then
-        echo "[ok] udev rule installed: ${udev_lib}"
+        udev_active="$udev_lib"
+    fi
+
+    if [[ -n "$udev_active" ]]; then
+        if udev_rule_lacks_7040 "$udev_active"; then
+            echo "[warn] udev rule lacks 0c45:7040 BootROM ISP recovery coverage: ${udev_active}"
+            echo "       To update for dual-PID (0c45:8006 + 0c45:7040) non-root access, run manually:"
+            echo "         sudo install -Dm644 \"${REPO_ROOT}/udev/70-c989m.rules\" /etc/udev/rules.d/70-c989m.rules"
+            echo "         sudo udevadm control --reload-rules"
+            echo "         sudo udevadm trigger --subsystem-match=hidraw"
+        else
+            echo "[ok] udev rule installed: ${udev_active}"
+        fi
     else
         echo "[missing] udev rule 70-c989m.rules not found in /etc/udev/rules.d or /usr/lib/udev/rules.d"
-        echo "          To enable non-root hidraw access, run manually:"
+        echo "          To enable non-root hidraw access (0c45:8006 + 0c45:7040), run manually:"
         echo "            sudo install -Dm644 \"${REPO_ROOT}/udev/70-c989m.rules\" /etc/udev/rules.d/70-c989m.rules"
         echo "            sudo udevadm control --reload-rules"
         echo "            sudo udevadm trigger --subsystem-match=hidraw"

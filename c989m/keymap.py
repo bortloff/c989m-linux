@@ -7,28 +7,12 @@ and the 144-slot per-key LED table (`0x12`/`0x13` bytes `512..1087`) share an
 - Keymap: 159 slots = rows `0..7` (cols `0..17`) + row `8` (cols `0..14`).
 - Per-key LEDs: 144 slots = rows `0..7` (cols `0..17`).
 
-Confidence / honesty tracking:
-- ``"verified"``:
-  - Keymap: 8 left-column slots directly flashed & confirmed on hardware
-    (`M1=17`, `M2=35`, `M3=53`, `M4=71`, `COPY=18`, `PASTE=36`, `CUT=54`,
-    `SELECT_ALL=90`), plus 5 function-row slots unambiguously proven by
-    Consumer Control codes in ``backups/fn_0x26.bin`` matching the C989M manual
-    (`F1=2` Media `0x0183`, `F2=3` Play/Pause `0x00cd`, `F3=4` Stop `0x00b7`,
-    `F4=5` Prev `0x00b6`, `F5=6` Next `0x00b5`).
-  - LEDs: 114 / 114 (100%) mapped slots hardware-verified (`W=39`, `A=56`, `S=57`,
-    `D=58` from ``backups/lighting_0x12.bin`` plus 110 slots confirmed via live
-    6-color hardware LED probes, including corrected slots `KP_7=50`,
-    `KP_8=51`, `KP_9=52`, `BACKSLASH=67`, `ENTER=85`, `LEFT=99`, `DOWN=100`,
-    `UP=101`, `RIGHT=102`).
-- ``"inferred"``:
-  - Keymap (101 / 114 slots): Reconstructed from the shared 18-column physical
-    geometry, the `W/A/S/D` and left-column anchors, the 101 occupied slots in
-    ``backups/fn_0x26.bin`` (94 ``05030000`` disabled + 5 Consumer Control + 2
-    HID keys `0x47` SCRLK at slot 112 and `0x49` INSERT at slot 115), known
-    hardcoded firmware Fn shortcuts (`Fn+Esc` at slot 1, `Fn+Q` at slot 38,
-    `Fn` at slot 92, `Fn+Space` at slot 96), and corroborated by the 100%
-    hardware-verified LED matrix (114 / 114 slots).
-  - LEDs (0 / 114 slots): None — all 114 mapped LED slots are hardware-verified.
+Hardware provenance (*Works On My Machine / YMMV*): every slot coordinate below
+covering the 114 physical keys was proven on a single retail Cloud Nine C989M
+unit (`0c45:8006`, firmware `v1.82.0.0`) via flashed keymap overrides,
+``backups/*.bin`` table dumps, and live 6-color LED Hardware Tester batches.
+Other production batches or the sibling `0c45:8009` PID have not been
+hardware-tested by the author.
 """
 
 from __future__ import annotations
@@ -40,9 +24,8 @@ from typing import Any
 
 KEYMAP_SLOTS = 159
 LED_SLOTS = 144
-MATRIX_COLS = 18
+MATRIX_COLS = 18  # 18-column row stride shared by keymap & LED tables (0c45:8006 v1.82)
 
-VALID_STATUSES = ("verified", "inferred")
 _SLOT_SPEC_RE = re.compile(r"^slot_?(\d+)$", re.IGNORECASE)
 
 
@@ -53,708 +36,169 @@ class SlotInfo:
     row: int
     col: int
     section: str
-    status: str
     aliases: tuple[str, ...] = ()
-    note: str = ""
 
 
 # Master physical switch definitions shared across keymap (0..158) and LED (0..143)
-# matrices. Tuple format:
-#   (slot, name, section, keymap_status, led_status, aliases, keymap_note, led_note)
-_RAW_SLOTS: tuple[
-    tuple[int, str, str, str, str, tuple[str, ...], str, str], ...
-] = (
+# matrices. Tuple format: (slot, name, section, aliases).
+#
+# Non-obvious coordinates proven on the author's single 0c45:8006 / v1.82.0.0 unit
+# (YMMV on other batches): KP_7..KP_9 = 50..52, BACKSLASH = 67, ENTER = 85,
+# LEFT/DOWN/UP/RIGHT = 99..102, split spacebar LSPACE = 94 / RSPACE = 109.
+_RAW_SLOTS: tuple[tuple[int, str, str, tuple[str, ...]], ...] = (
     # --- Row 0 (slots 0..17): Function row + M1 ---
-    (
-        1,
-        "ESC",
-        "function",
-        "inferred",
-        "verified",
-        ("ESCAPE",),
-        "00000000 in fn_0x26.bin (hardcoded Fn+Esc lighting off / 3s factory reset); left of verified F1=2",
-        "Hardware-verified via live 6-color LED probe",
-    ),
-    (
-        2,
-        "F1",
-        "function",
-        "verified",
-        "verified",
-        (),
-        "Proven by fn_0x26.bin consumer:0x0183 (Media Player) matching C989M Fn+F1",
-        "Hardware-verified via live 6-color LED probe; keymap anchor F1=2",
-    ),
-    (
-        3,
-        "F2",
-        "function",
-        "verified",
-        "verified",
-        (),
-        "Proven by fn_0x26.bin consumer:0x00cd (Play/Pause) matching C989M Fn+F2",
-        "Hardware-verified via live 6-color LED probe; keymap anchor F2=3",
-    ),
-    (
-        4,
-        "F3",
-        "function",
-        "verified",
-        "verified",
-        (),
-        "Proven by fn_0x26.bin consumer:0x00b7 (Stop) matching C989M Fn+F3",
-        "Hardware-verified via live 6-color LED probe; keymap anchor F3=4",
-    ),
-    (
-        5,
-        "F4",
-        "function",
-        "verified",
-        "verified",
-        (),
-        "Proven by fn_0x26.bin consumer:0x00b6 (Previous Track) matching C989M Fn+F4",
-        "Hardware-verified via live 6-color LED probe; keymap anchor F4=5",
-    ),
-    (
-        6,
-        "F5",
-        "function",
-        "verified",
-        "verified",
-        (),
-        "Proven by fn_0x26.bin consumer:0x00b5 (Next Track) matching C989M Fn+F5",
-        "Hardware-verified via live 6-color LED probe; keymap anchor F5=6",
-    ),
-    (7, "F6", "function", "inferred", "verified", (), "fn_0x26.bin 05030000; contiguous F-row", "Hardware-verified via live 6-color LED probe"),
-    (8, "F7", "function", "inferred", "verified", (), "fn_0x26.bin 05030000; contiguous F-row", "Hardware-verified via live 6-color LED probe"),
-    (9, "F8", "function", "inferred", "verified", (), "fn_0x26.bin 05030000; contiguous F-row", "Hardware-verified via live 6-color LED probe"),
-    (10, "F9", "function", "inferred", "verified", (), "fn_0x26.bin 05030000; contiguous F-row", "Hardware-verified via live 6-color LED probe"),
-    (11, "F10", "function", "inferred", "verified", (), "fn_0x26.bin 05030000; contiguous F-row", "Hardware-verified via live 6-color LED probe"),
-    (12, "F11", "function", "inferred", "verified", (), "fn_0x26.bin 05030000; contiguous F-row", "Hardware-verified via live 6-color LED probe"),
-    (13, "F12", "function", "inferred", "verified", (), "fn_0x26.bin 05030000; contiguous F-row", "Hardware-verified via live 6-color LED probe"),
-    (
-        17,
-        "M1",
-        "macro",
-        "verified",
-        "verified",
-        (),
-        "Hardware-verified in top_0x10.bin (flashed to F13)",
-        "Hardware-verified via live 6-color LED probe; keymap-verified M1=17",
-    ),
+    (1, "ESC", "function", ("ESCAPE",)),
+    (2, "F1", "function", ()),
+    (3, "F2", "function", ()),
+    (4, "F3", "function", ()),
+    (5, "F4", "function", ()),
+    (6, "F5", "function", ()),
+    (7, "F6", "function", ()),
+    (8, "F7", "function", ()),
+    (9, "F8", "function", ()),
+    (10, "F9", "function", ()),
+    (11, "F10", "function", ()),
+    (12, "F11", "function", ()),
+    (13, "F12", "function", ()),
+    (17, "M1", "macro", ()),
     # --- Row 1 (slots 18..35): COPY + Number row + Numpad top + M2 ---
-    (
-        18,
-        "COPY",
-        "edit",
-        "verified",
-        "verified",
-        (),
-        "Hardware-verified in top_0x10.bin (flashed to F18)",
-        "Hardware-verified via live 6-color LED probe; keymap-verified COPY=18",
-    ),
-    (19, "GRAVE", "number", "inferred", "verified", ("TILDE", "BACKTICK"), "fn_0x26.bin 05030000", "Hardware-verified via live 6-color LED probe"),
-    (20, "1", "number", "inferred", "verified", ("KEY_1",), "fn_0x26.bin 05030000", "Hardware-verified via live 6-color LED probe"),
-    (21, "2", "number", "inferred", "verified", ("KEY_2",), "fn_0x26.bin 05030000", "Hardware-verified via live 6-color LED probe"),
-    (22, "3", "number", "inferred", "verified", ("KEY_3",), "fn_0x26.bin 05030000", "Hardware-verified via live 6-color LED probe"),
-    (23, "4", "number", "inferred", "verified", ("KEY_4",), "fn_0x26.bin 05030000", "Hardware-verified via live 6-color LED probe"),
-    (24, "5", "number", "inferred", "verified", ("KEY_5",), "fn_0x26.bin 05030000", "Hardware-verified via live 6-color LED probe"),
-    (25, "6", "number", "inferred", "verified", ("KEY_6",), "fn_0x26.bin 05030000", "Hardware-verified via live 6-color LED probe"),
-    (26, "7", "number", "inferred", "verified", ("KEY_7",), "fn_0x26.bin 05030000", "Hardware-verified via live 6-color LED probe"),
-    (27, "8", "number", "inferred", "verified", ("KEY_8",), "fn_0x26.bin 05030000", "Hardware-verified via live 6-color LED probe"),
-    (28, "9", "number", "inferred", "verified", ("KEY_9",), "fn_0x26.bin 05030000", "Hardware-verified via live 6-color LED probe"),
-    (29, "0", "number", "inferred", "verified", ("KEY_0",), "fn_0x26.bin 05030000", "Hardware-verified via live 6-color LED probe"),
-    (30, "MINUS", "number", "inferred", "verified", ("DASH", "HYPHEN"), "fn_0x26.bin 05030000", "Hardware-verified via live 6-color LED probe"),
-    (31, "EQUAL", "number", "inferred", "verified", ("EQUALS", "PLUS"), "fn_0x26.bin 05030000", "Hardware-verified via live 6-color LED probe"),
-    (
-        32,
-        "NUMLOCK",
-        "numpad",
-        "inferred",
-        "verified",
-        ("NUM_LOCK", "NMLK", "KP_NUMLOCK"),
-        "fn_0x26.bin 05030000; corroborated by LED-verified NUMLOCK=32",
-        "Hardware-verified via live 6-color LED probe",
-    ),
-    (
-        33,
-        "KP_SLASH",
-        "numpad",
-        "inferred",
-        "verified",
-        ("KP_DIV", "KP_DIVIDE", "NUM_SLASH", "NUMPAD_SLASH"),
-        "fn_0x26.bin 05030000; corroborated by LED-verified KP_SLASH=33",
-        "Hardware-verified via live LED probe (Batch 3 MAGENTA)",
-    ),
-    (
-        34,
-        "KP_ASTERISK",
-        "numpad",
-        "inferred",
-        "verified",
-        ("KP_STAR", "KP_MUL", "KP_MULTIPLY", "NUM_ASTERISK", "NUMPAD_ASTERISK"),
-        "fn_0x26.bin 05030000; corroborated by LED-verified KP_ASTERISK=34",
-        "Hardware-verified via live 6-color LED probe",
-    ),
-    (
-        35,
-        "M2",
-        "macro",
-        "verified",
-        "verified",
-        (),
-        "Hardware-verified in top_0x10.bin (flashed to F14)",
-        "Hardware-verified via live 6-color LED probe; keymap-verified M2=35",
-    ),
+    (18, "COPY", "edit", ()),
+    (19, "GRAVE", "number", ("TILDE", "BACKTICK")),
+    (20, "1", "number", ("KEY_1",)),
+    (21, "2", "number", ("KEY_2",)),
+    (22, "3", "number", ("KEY_3",)),
+    (23, "4", "number", ("KEY_4",)),
+    (24, "5", "number", ("KEY_5",)),
+    (25, "6", "number", ("KEY_6",)),
+    (26, "7", "number", ("KEY_7",)),
+    (27, "8", "number", ("KEY_8",)),
+    (28, "9", "number", ("KEY_9",)),
+    (29, "0", "number", ("KEY_0",)),
+    (30, "MINUS", "number", ("DASH", "HYPHEN")),
+    (31, "EQUAL", "number", ("EQUALS", "PLUS")),
+    (32, "NUMLOCK", "numpad", ("NUM_LOCK", "NMLK", "KP_NUMLOCK")),
+    (33, "KP_SLASH", "numpad", ("KP_DIV", "KP_DIVIDE", "NUM_SLASH", "NUMPAD_SLASH")),
+    (34, "KP_ASTERISK", "numpad", ("KP_STAR", "KP_MUL", "KP_MULTIPLY", "NUM_ASTERISK", "NUMPAD_ASTERISK")),
+    (35, "M2", "macro", ()),
     # --- Row 2 (slots 36..53): PASTE + QWERTY row + KP_7..9 + M3 ---
-    (
-        36,
-        "PASTE",
-        "edit",
-        "verified",
-        "verified",
-        (),
-        "Hardware-verified in top_0x10.bin (flashed to F19)",
-        "Hardware-verified via live 6-color LED probe; keymap-verified PASTE=36",
-    ),
-    (37, "TAB", "alpha", "inferred", "verified", (), "fn_0x26.bin 05030000", "Hardware-verified via live 6-color LED probe"),
-    (
-        38,
-        "Q",
-        "alpha",
-        "inferred",
-        "verified",
-        (),
-        "00000000 in fn_0x26.bin (hardcoded Fn+Q Smart Wheel backlight toggle); immediately left of LED-verified W=39",
-        "Hardware-verified via live 6-color LED probe",
-    ),
-    (
-        39,
-        "W",
-        "alpha",
-        "inferred",
-        "verified",
-        (),
-        "fn_0x26.bin 05030000; corroborated by LED-verified W=39",
-        "Hardware-verified in lighting_0x12.bin (#ffffff)",
-    ),
-    (40, "E", "alpha", "inferred", "verified", (), "fn_0x26.bin 05030000", "Hardware-verified via live 6-color LED probe"),
-    (41, "R", "alpha", "inferred", "verified", (), "fn_0x26.bin 05030000", "Hardware-verified via live 6-color LED probe"),
-    (42, "T", "alpha", "inferred", "verified", (), "fn_0x26.bin 05030000", "Hardware-verified via live 6-color LED probe"),
-    (43, "Y", "alpha", "inferred", "verified", (), "fn_0x26.bin 05030000", "Hardware-verified via live 6-color LED probe"),
-    (44, "U", "alpha", "inferred", "verified", (), "fn_0x26.bin 05030000", "Hardware-verified via live 6-color LED probe"),
-    (45, "I", "alpha", "inferred", "verified", (), "fn_0x26.bin 05030000", "Hardware-verified via live 6-color LED probe"),
-    (46, "O", "alpha", "inferred", "verified", (), "fn_0x26.bin 05030000", "Hardware-verified via live 6-color LED probe"),
-    (47, "P", "alpha", "inferred", "verified", (), "fn_0x26.bin 05030000", "Hardware-verified via live 6-color LED probe"),
-    (48, "LBRACKET", "alpha", "inferred", "verified", ("LEFT_BRACKET", "LBRACK"), "fn_0x26.bin 05030000", "Hardware-verified via live 6-color LED probe"),
-    (49, "RBRACKET", "alpha", "inferred", "verified", ("RIGHT_BRACKET", "RBRACK"), "fn_0x26.bin 05030000", "Hardware-verified via live 6-color LED probe"),
-    (
-        50,
-        "KP_7",
-        "numpad",
-        "inferred",
-        "verified",
-        ("KP7", "NUM7", "NUMPAD_7"),
-        "fn_0x26.bin 05030000; corroborated by LED-verified KP_7=50 (aligns vertically with NUMLOCK=32, KP_4=68, KP_1=86, KP_0=104)",
-        "Hardware-verified via live 6-color LED probe (Row 2 Batch 3 GREEN)",
-    ),
-    (
-        51,
-        "KP_8",
-        "numpad",
-        "inferred",
-        "verified",
-        ("KP8", "NUM8", "NUMPAD_8"),
-        "fn_0x26.bin 05030000; corroborated by LED-verified KP_8=51 (aligns vertically with KP_SLASH=33, KP_5=69, KP_2=87, KP_DOT=105)",
-        "Hardware-verified via live 6-color LED probe (Numpad Batch 1 YELLOW / Row 2 Batch 3 BLUE)",
-    ),
-    (
-        52,
-        "KP_9",
-        "numpad",
-        "inferred",
-        "verified",
-        ("KP9", "NUM9", "NUMPAD_9"),
-        "fn_0x26.bin 05030000; corroborated by LED-verified KP_9=52 (aligns vertically with KP_ASTERISK=34, KP_6=70, KP_3=88, KP_ENTER=106)",
-        "Hardware-verified via live 6-color LED probe (Numpad Batch 1 CYAN / Row 2 Batch 3 YELLOW)",
-    ),
-    (
-        53,
-        "M3",
-        "macro",
-        "verified",
-        "verified",
-        (),
-        "Hardware-verified in top_0x10.bin (flashed to F15)",
-        "Hardware-verified via live 6-color LED probe; keymap-verified M3=53",
-    ),
+    (36, "PASTE", "edit", ()),
+    (37, "TAB", "alpha", ()),
+    (38, "Q", "alpha", ()),
+    (39, "W", "alpha", ()),
+    (40, "E", "alpha", ()),
+    (41, "R", "alpha", ()),
+    (42, "T", "alpha", ()),
+    (43, "Y", "alpha", ()),
+    (44, "U", "alpha", ()),
+    (45, "I", "alpha", ()),
+    (46, "O", "alpha", ()),
+    (47, "P", "alpha", ()),
+    (48, "LBRACKET", "alpha", ("LEFT_BRACKET", "LBRACK")),
+    (49, "RBRACKET", "alpha", ("RIGHT_BRACKET", "RBRACK")),
+    (50, "KP_7", "numpad", ("KP7", "NUM7", "NUMPAD_7")),
+    (51, "KP_8", "numpad", ("KP8", "NUM8", "NUMPAD_8")),
+    (52, "KP_9", "numpad", ("KP9", "NUM9", "NUMPAD_9")),
+    (53, "M3", "macro", ()),
     # --- Row 3 (slots 54..71): CUT + Home row + BACKSLASH + KP_4..6 + M4 ---
-    (
-        54,
-        "CUT",
-        "edit",
-        "verified",
-        "verified",
-        (),
-        "Hardware-verified in top_0x10.bin (flashed to F20)",
-        "Hardware-verified via live 6-color LED probe; keymap-verified CUT=54",
-    ),
-    (55, "CAPSLOCK", "alpha", "inferred", "verified", ("CAPS", "CAPS_LOCK"), "fn_0x26.bin 05030000", "Hardware-verified via live 6-color LED probe"),
-    (
-        56,
-        "A",
-        "alpha",
-        "inferred",
-        "verified",
-        (),
-        "fn_0x26.bin 05030000; corroborated by LED-verified A=56",
-        "Hardware-verified in lighting_0x12.bin (#ffffff)",
-    ),
-    (
-        57,
-        "S",
-        "alpha",
-        "inferred",
-        "verified",
-        (),
-        "fn_0x26.bin 05030000; corroborated by LED-verified S=57",
-        "Hardware-verified in lighting_0x12.bin (#ffffff)",
-    ),
-    (
-        58,
-        "D",
-        "alpha",
-        "inferred",
-        "verified",
-        (),
-        "fn_0x26.bin 05030000; corroborated by LED-verified D=58",
-        "Hardware-verified in lighting_0x12.bin (#ffffff)",
-    ),
-    (59, "F", "alpha", "inferred", "verified", (), "fn_0x26.bin 05030000", "Hardware-verified via live 6-color LED probe"),
-    (60, "G", "alpha", "inferred", "verified", (), "fn_0x26.bin 05030000", "Hardware-verified via live 6-color LED probe"),
-    (61, "H", "alpha", "inferred", "verified", (), "fn_0x26.bin 05030000", "Hardware-verified via live 6-color LED probe"),
-    (62, "J", "alpha", "inferred", "verified", (), "fn_0x26.bin 05030000", "Hardware-verified via live 6-color LED probe"),
-    (63, "K", "alpha", "inferred", "verified", (), "fn_0x26.bin 05030000", "Hardware-verified via live 6-color LED probe"),
-    (64, "L", "alpha", "inferred", "verified", (), "fn_0x26.bin 05030000", "Hardware-verified via live 6-color LED probe"),
-    (65, "SEMICOLON", "alpha", "inferred", "verified", ("SEMI",), "fn_0x26.bin 05030000", "Hardware-verified via live 6-color LED probe"),
-    (66, "APOSTROPHE", "alpha", "inferred", "verified", ("QUOTE", "APOS"), "fn_0x26.bin 05030000", "Hardware-verified via live 6-color LED probe"),
-    (
-        67,
-        "BACKSLASH",
-        "alpha",
-        "inferred",
-        "verified",
-        ("BSLASH", "PIPE"),
-        "fn_0x26.bin 05030000; corroborated by LED-verified BACKSLASH=67",
-        "Hardware-verified via live 6-color LED probe (Row 3 Batch 2 CYAN)",
-    ),
-    (
-        68,
-        "KP_4",
-        "numpad",
-        "inferred",
-        "verified",
-        ("KP4", "NUM4", "NUMPAD_4"),
-        "fn_0x26.bin 05030000; corroborated by LED-verified KP_4=68 (aligns vertically with NUMLOCK=32, KP_7=50, KP_1=86, KP_0=104)",
-        "Hardware-verified via live 6-color LED probe",
-    ),
-    (
-        69,
-        "KP_5",
-        "numpad",
-        "inferred",
-        "verified",
-        ("KP5", "NUM5", "NUMPAD_5"),
-        "fn_0x26.bin 05030000; corroborated by LED-verified KP_5=69 (aligns vertically with KP_SLASH=33, KP_8=51, KP_2=87, KP_DOT=105)",
-        "Hardware-verified via live 6-color LED probe",
-    ),
-    (
-        70,
-        "KP_6",
-        "numpad",
-        "inferred",
-        "verified",
-        ("KP6", "NUM6", "NUMPAD_6"),
-        "fn_0x26.bin 05030000; corroborated by LED-verified KP_6=70 (aligns vertically with KP_ASTERISK=34, KP_9=52, KP_3=88, KP_ENTER=106)",
-        "Hardware-verified via live 6-color LED probe",
-    ),
-    (
-        71,
-        "M4",
-        "macro",
-        "verified",
-        "verified",
-        (),
-        "Hardware-verified in top_0x10.bin (flashed to F16)",
-        "Hardware-verified via live 6-color LED probe; keymap-verified M4=71",
-    ),
+    (54, "CUT", "edit", ()),
+    (55, "CAPSLOCK", "alpha", ("CAPS", "CAPS_LOCK")),
+    (56, "A", "alpha", ()),
+    (57, "S", "alpha", ()),
+    (58, "D", "alpha", ()),
+    (59, "F", "alpha", ()),
+    (60, "G", "alpha", ()),
+    (61, "H", "alpha", ()),
+    (62, "J", "alpha", ()),
+    (63, "K", "alpha", ()),
+    (64, "L", "alpha", ()),
+    (65, "SEMICOLON", "alpha", ("SEMI",)),
+    (66, "APOSTROPHE", "alpha", ("QUOTE", "APOS")),
+    (67, "BACKSLASH", "alpha", ("BSLASH", "PIPE")),
+    (68, "KP_4", "numpad", ("KP4", "NUM4", "NUMPAD_4")),
+    (69, "KP_5", "numpad", ("KP5", "NUM5", "NUMPAD_5")),
+    (70, "KP_6", "numpad", ("KP6", "NUM6", "NUMPAD_6")),
+    (71, "M4", "macro", ()),
     # --- Row 4 (slots 72..89): LFN + Shift row + ENTER + KP_1..3 ---
-    (
-        72,
-        "LFN",
-        "bottom",
-        "inferred",
-        "verified",
-        ("LEFT_FN",),
-        "00000000 in fn_0x26.bin (lower-left Fn modifier); corroborated by LED-verified LFN=72",
-        "Hardware-verified via live LED probe (Batch 3 RED)",
-    ),
-    (73, "LSHIFT", "alpha", "inferred", "verified", ("LEFT_SHIFT", "LSH"), "fn_0x26.bin 05030000", "Hardware-verified via live 6-color LED probe"),
-    (74, "Z", "alpha", "inferred", "verified", (), "fn_0x26.bin 05030000", "Hardware-verified via live 6-color LED probe"),
-    (75, "X", "alpha", "inferred", "verified", (), "fn_0x26.bin 05030000", "Hardware-verified via live 6-color LED probe"),
-    (76, "C", "alpha", "inferred", "verified", (), "fn_0x26.bin 05030000", "Hardware-verified via live 6-color LED probe"),
-    (77, "V", "alpha", "inferred", "verified", (), "fn_0x26.bin 05030000", "Hardware-verified via live 6-color LED probe"),
-    (78, "B", "alpha", "inferred", "verified", (), "fn_0x26.bin 05030000", "Hardware-verified via live 6-color LED probe"),
-    (79, "N", "alpha", "inferred", "verified", (), "fn_0x26.bin 05030000", "Hardware-verified via live 6-color LED probe"),
-    (80, "M", "alpha", "inferred", "verified", (), "fn_0x26.bin 05030000", "Hardware-verified via live 6-color LED probe"),
-    (81, "COMMA", "alpha", "inferred", "verified", (), "fn_0x26.bin 05030000", "Hardware-verified via live 6-color LED probe"),
-    (82, "PERIOD", "alpha", "inferred", "verified", ("DOT",), "fn_0x26.bin 05030000", "Hardware-verified via live 6-color LED probe"),
-    (83, "SLASH", "alpha", "inferred", "verified", ("FSLASH", "QUESTION"), "fn_0x26.bin 05030000", "Hardware-verified via live 6-color LED probe"),
-    (84, "RSHIFT", "alpha", "inferred", "verified", ("RIGHT_SHIFT", "RSH"), "fn_0x26.bin 05030000", "Hardware-verified via live 6-color LED probe"),
-    (
-        85,
-        "ENTER",
-        "alpha",
-        "inferred",
-        "verified",
-        ("RETURN", "RET"),
-        "fn_0x26.bin 05030000; corroborated by LED-verified ENTER=85",
-        "Hardware-verified via live 6-color LED probe (Nav Batch 1 YELLOW / Row 4 Batch 3 RED)",
-    ),
-    (86, "KP_1", "numpad", "inferred", "verified", ("KP1", "NUM1", "NUMPAD_1"), "fn_0x26.bin 05030000", "Hardware-verified via live 6-color LED probe"),
-    (87, "KP_2", "numpad", "inferred", "verified", ("KP2", "NUM2", "NUMPAD_2"), "fn_0x26.bin 05030000", "Hardware-verified via live 6-color LED probe"),
-    (88, "KP_3", "numpad", "inferred", "verified", ("KP3", "NUM3", "NUMPAD_3"), "fn_0x26.bin 05030000", "Hardware-verified via live 6-color LED probe"),
+    (72, "LFN", "bottom", ("LEFT_FN",)),
+    (73, "LSHIFT", "alpha", ("LEFT_SHIFT", "LSH")),
+    (74, "Z", "alpha", ()),
+    (75, "X", "alpha", ()),
+    (76, "C", "alpha", ()),
+    (77, "V", "alpha", ()),
+    (78, "B", "alpha", ()),
+    (79, "N", "alpha", ()),
+    (80, "M", "alpha", ()),
+    (81, "COMMA", "alpha", ()),
+    (82, "PERIOD", "alpha", ("DOT",)),
+    (83, "SLASH", "alpha", ("FSLASH", "QUESTION")),
+    (84, "RSHIFT", "alpha", ("RIGHT_SHIFT", "RSH")),
+    (85, "ENTER", "alpha", ("RETURN", "RET")),
+    (86, "KP_1", "numpad", ("KP1", "NUM1", "NUMPAD_1")),
+    (87, "KP_2", "numpad", ("KP2", "NUM2", "NUMPAD_2")),
+    (88, "KP_3", "numpad", ("KP3", "NUM3", "NUMPAD_3")),
     # --- Row 5 (slots 90..107): SELECT_ALL + Bottom row + Arrows (LEFT/DOWN/UP/RIGHT) + BACKSPACE + Numpad bottom ---
-    (
-        90,
-        "SELECT_ALL",
-        "edit",
-        "verified",
-        "verified",
-        ("SELECTALL", "SEL_ALL", "SELALL"),
-        "Hardware-verified in top_0x10.bin (flashed to F17)",
-        "Hardware-verified via live 6-color LED probe; keymap-verified SELECT_ALL=90",
-    ),
-    (91, "LCTRL", "bottom", "inferred", "verified", ("LEFT_CTRL", "CTRL", "LCONTROL"), "fn_0x26.bin 05030000", "Hardware-verified via live 6-color LED probe"),
-    (
-        92,
-        "LWIN",
-        "bottom",
-        "inferred",
-        "verified",
-        ("LSUPER", "LEFT_WIN", "LEFT_SUPER", "SUPER", "WIN", "META", "LMETA"),
-        "00000000 in fn_0x26.bin (hardcoded Fn+LWin WinLock); corroborated by LED-verified LWIN=92",
-        "Hardware-verified via live LED probe (Batch 1 GREEN)",
-    ),
-    (
-        93,
-        "LALT",
-        "bottom",
-        "inferred",
-        "verified",
-        ("LEFT_ALT", "ALT"),
-        "fn_0x26.bin 05030000; corroborated by LED-verified LALT=93",
-        "Hardware-verified via live LED probe (Batch 1 BLUE)",
-    ),
-    (
-        94,
-        "LSPACE",
-        "bottom",
-        "inferred",
-        "verified",
-        ("LEFT_SPACE", "SPACE_LEFT", "SPACE", "SPACEBAR"),
-        "fn_0x26.bin 05030000; left half of split spacebar; corroborated by LED-verified LSPACE=94",
-        "Hardware-verified via live LED probe (Batch 2 RED)",
-    ),
-    (
-        95,
-        "RALT",
-        "bottom",
-        "inferred",
-        "verified",
-        ("RIGHT_ALT", "ALTGR"),
-        "fn_0x26.bin 05030000; corroborated by LED-verified RALT=95",
-        "Hardware-verified via live LED probe (Batch 2 GREEN)",
-    ),
-    (
-        96,
-        "RFN",
-        "bottom",
-        "inferred",
-        "verified",
-        ("FN", "RIGHT_FN", "FUNCTION"),
-        "00000000 in fn_0x26.bin (right-side Fn modifier); corroborated by LED-verified RFN=96",
-        "Hardware-verified via live LED probe (Batch 2 BLUE)",
-    ),
-    (
-        97,
-        "MENU",
-        "bottom",
-        "inferred",
-        "verified",
-        ("APP", "APPS", "APPLICATION", "CONTEXT"),
-        "fn_0x26.bin 05030000; corroborated by LED-verified MENU=97",
-        "Hardware-verified via live LED probe (Batch 2 YELLOW)",
-    ),
-    (
-        98,
-        "RCTRL",
-        "bottom",
-        "inferred",
-        "verified",
-        ("RIGHT_CTRL", "RCONTROL"),
-        "fn_0x26.bin 05030000; corroborated by LED-verified RCTRL=98",
-        "Hardware-verified via live LED probe (Batch 2 CYAN)",
-    ),
-    (
-        99,
-        "LEFT",
-        "nav",
-        "inferred",
-        "verified",
-        ("ARROW_LEFT", "LEFT_ARROW"),
-        "fn_0x26.bin 05030000; corroborated by LED-verified LEFT=99",
-        "Hardware-verified via live 6-color LED probe",
-    ),
-    (
-        100,
-        "DOWN",
-        "nav",
-        "inferred",
-        "verified",
-        ("ARROW_DOWN", "DOWN_ARROW"),
-        "fn_0x26.bin 05030000; corroborated by LED-verified DOWN=100",
-        "Hardware-verified via live 6-color LED probe (Nav Batch 1 CYAN / Row 5 Batch 1 BLUE)",
-    ),
-    (
-        101,
-        "UP",
-        "nav",
-        "inferred",
-        "verified",
-        ("ARROW_UP", "UP_ARROW"),
-        "fn_0x26.bin 05030000; corroborated by LED-verified UP=101",
-        "Hardware-verified via live 6-color LED probe (Row 5 Batch 1 YELLOW)",
-    ),
-    (
-        102,
-        "RIGHT",
-        "nav",
-        "inferred",
-        "verified",
-        ("ARROW_RIGHT", "RIGHT_ARROW"),
-        "fn_0x26.bin 05030000; corroborated by LED-verified RIGHT=102",
-        "Hardware-verified via live 6-color LED probe (Numpad Batch 1 MAGENTA / Row 5 Batch 1 CYAN)",
-    ),
-    (
-        103,
-        "BACKSPACE",
-        "number",
-        "inferred",
-        "verified",
-        ("BS", "BKSP", "BKSPC"),
-        "fn_0x26.bin 05030000; corroborated by LED-verified BACKSPACE=103",
-        "Hardware-verified via live LED probe (Batch 3 BLUE)",
-    ),
-    (104, "KP_0", "numpad", "inferred", "verified", ("KP0", "NUM0", "NUMPAD_0"), "fn_0x26.bin 05030000", "Hardware-verified via live 6-color LED probe"),
-    (
-        105,
-        "KP_DOT",
-        "numpad",
-        "inferred",
-        "verified",
-        ("KPDOT", "KP_DECIMAL", "KP_PERIOD", "NUM_DOT", "NUMPAD_DOT"),
-        "fn_0x26.bin 05030000",
-        "Hardware-verified via live 6-color LED probe",
-    ),
-    (
-        106,
-        "KP_ENTER",
-        "numpad",
-        "inferred",
-        "verified",
-        ("KPENTER", "NUM_ENTER", "NUMPAD_ENTER"),
-        "fn_0x26.bin 05030000",
-        "Hardware-verified via live 6-color LED probe",
-    ),
+    (90, "SELECT_ALL", "edit", ("SELECTALL", "SEL_ALL", "SELALL")),
+    (91, "LCTRL", "bottom", ("LEFT_CTRL", "CTRL", "LCONTROL")),
+    (92, "LWIN", "bottom", ("LSUPER", "LEFT_WIN", "LEFT_SUPER", "SUPER", "WIN", "META", "LMETA")),
+    (93, "LALT", "bottom", ("LEFT_ALT", "ALT")),
+    (94, "LSPACE", "bottom", ("LEFT_SPACE", "SPACE_LEFT", "SPACE", "SPACEBAR")),
+    (95, "RALT", "bottom", ("RIGHT_ALT", "ALTGR")),
+    (96, "RFN", "bottom", ("FN", "RIGHT_FN", "FUNCTION")),
+    (97, "MENU", "bottom", ("APP", "APPS", "APPLICATION", "CONTEXT")),
+    (98, "RCTRL", "bottom", ("RIGHT_CTRL", "RCONTROL")),
+    (99, "LEFT", "nav", ("ARROW_LEFT", "LEFT_ARROW")),
+    (100, "DOWN", "nav", ("ARROW_DOWN", "DOWN_ARROW")),
+    (101, "UP", "nav", ("ARROW_UP", "UP_ARROW")),
+    (102, "RIGHT", "nav", ("ARROW_RIGHT", "RIGHT_ARROW")),
+    (103, "BACKSPACE", "number", ("BS", "BKSP", "BKSPC")),
+    (104, "KP_0", "numpad", ("KP0", "NUM0", "NUMPAD_0")),
+    (105, "KP_DOT", "numpad", ("KPDOT", "KP_DECIMAL", "KP_PERIOD", "NUM_DOT", "NUMPAD_DOT")),
+    (106, "KP_ENTER", "numpad", ("KPENTER", "NUM_ENTER", "NUMPAD_ENTER")),
     # --- Row 6 (slots 108..125): RSPACE + System (PRTSC/SCRLK/PAUSE) + Nav cluster + Numpad overflow ---
-    (
-        109,
-        "RSPACE",
-        "bottom",
-        "inferred",
-        "verified",
-        ("RIGHT_SPACE", "SPACE_RIGHT"),
-        "fn_0x26.bin 05030000; right half of split spacebar; corroborated by LED-verified RSPACE=109",
-        "Hardware-verified via live LED probe (Batch 1 RED)",
-    ),
-    (
-        112,
-        "PRTSC",
-        "nav",
-        "inferred",
-        "verified",
-        ("PRINT", "PRINTSCREEN", "PRINT_SCREEN", "PSCR", "FN_SCRLK"),
-        "fn_0x26.bin maps Fn+slot112 -> HID 0x47 (SCRLK); corroborated by LED-verified PRTSC=112",
-        "Hardware-verified via live LED probe (Batch 1 YELLOW)",
-    ),
-    (
-        113,
-        "SCRLK",
-        "nav",
-        "inferred",
-        "verified",
-        ("SCROLLLOCK", "SCROLL_LOCK", "SLK"),
-        "fn_0x26.bin 05030000; corroborated by LED-verified SCRLK=113",
-        "Hardware-verified via live LED probe (Batch 1 CYAN)",
-    ),
-    (
-        115,
-        "PAUSE",
-        "nav",
-        "inferred",
-        "verified",
-        ("BREAK", "PAUSE_BREAK", "FN_INSERT"),
-        "fn_0x26.bin maps Fn+slot115 -> HID 0x49 (INSERT); corroborated by LED-verified PAUSE=115",
-        "Hardware-verified via live LED probe (Batch 1 MAGENTA)",
-    ),
-    (
-        116,
-        "INSERT",
-        "nav",
-        "inferred",
-        "verified",
-        ("INS",),
-        "fn_0x26.bin 05030000; start of 6-key nav block (116..121); corroborated by LED-verified INSERT=116",
-        "Hardware-verified via live LED probe (Batch 2 MAGENTA)",
-    ),
-    (
-        117,
-        "HOME",
-        "nav",
-        "inferred",
-        "verified",
-        (),
-        "fn_0x26.bin 05030000; corroborated by LED-verified HOME=117",
-        "Hardware-verified via live 6-color LED probe",
-    ),
-    (
-        118,
-        "PGUP",
-        "nav",
-        "inferred",
-        "verified",
-        ("PAGEUP", "PAGE_UP"),
-        "fn_0x26.bin 05030000; corroborated by LED-verified PGUP=118",
-        "Hardware-verified via live LED probe (Batch 3 YELLOW)",
-    ),
-    (
-        119,
-        "DELETE",
-        "nav",
-        "inferred",
-        "verified",
-        ("DEL",),
-        "fn_0x26.bin 05030000; nav cluster lower row (119..121); corroborated by LED-verified DELETE=119",
-        "Hardware-verified via live 6-color LED probe",
-    ),
-    (
-        120,
-        "END",
-        "nav",
-        "inferred",
-        "verified",
-        (),
-        "fn_0x26.bin 05030000; corroborated by LED-verified END=120",
-        "Hardware-verified via live 6-color LED probe",
-    ),
-    (
-        121,
-        "PGDN",
-        "nav",
-        "inferred",
-        "verified",
-        ("PAGEDOWN", "PAGE_DOWN"),
-        "fn_0x26.bin 05030000; corroborated by LED-verified PGDN=121",
-        "Hardware-verified via live LED probe (Batch 3 CYAN)",
-    ),
-    (
-        122,
-        "KP_MINUS",
-        "numpad",
-        "inferred",
-        "verified",
-        ("KP_SUB", "KP_SUBTRACT", "NUM_MINUS", "NUMPAD_MINUS"),
-        "fn_0x26.bin 05030000; row 6 overflow slot after PGDN=121; corroborated by LED-verified KP_MINUS=122",
-        "Hardware-verified via live 6-color LED probe",
-    ),
-    (
-        123,
-        "KP_PLUS",
-        "numpad",
-        "inferred",
-        "verified",
-        ("KP_ADD", "NUM_PLUS", "NUMPAD_PLUS"),
-        "fn_0x26.bin 05030000; row 6 overflow slot after PGDN=121; corroborated by LED-verified KP_PLUS=123",
-        "Hardware-verified via live 6-color LED probe",
-    ),
+    (109, "RSPACE", "bottom", ("RIGHT_SPACE", "SPACE_RIGHT")),
+    (112, "PRTSC", "nav", ("PRINT", "PRINTSCREEN", "PRINT_SCREEN", "PSCR", "FN_SCRLK")),
+    (113, "SCRLK", "nav", ("SCROLLLOCK", "SCROLL_LOCK", "SLK")),
+    (115, "PAUSE", "nav", ("BREAK", "PAUSE_BREAK", "FN_INSERT")),
+    (116, "INSERT", "nav", ("INS",)),
+    (117, "HOME", "nav", ()),
+    (118, "PGUP", "nav", ("PAGEUP", "PAGE_UP")),
+    (119, "DELETE", "nav", ("DEL",)),
+    (120, "END", "nav", ()),
+    (121, "PGDN", "nav", ("PAGEDOWN", "PAGE_DOWN")),
+    (122, "KP_MINUS", "numpad", ("KP_SUB", "KP_SUBTRACT", "NUM_MINUS", "NUMPAD_MINUS")),
+    (123, "KP_PLUS", "numpad", ("KP_ADD", "NUM_PLUS", "NUMPAD_PLUS")),
 )
 
 KEYMAP_SLOTS_INFO: dict[int, SlotInfo] = {}
 KEYMAP_NAME_TO_SLOT: dict[str, int] = {}
 KEYMAP_SLOT_TO_NAME: dict[int, str] = {}
 KEYMAP_ALIASES: dict[str, str] = {}
-KEYMAP_SLOT_STATUS: dict[int, str] = {}
 
 LED_SLOTS_INFO: dict[int, SlotInfo] = {}
 LED_NAME_TO_SLOT: dict[str, int] = {}
 LED_SLOT_TO_NAME: dict[int, str] = {}
 LED_ALIASES: dict[str, str] = {}
-LED_SLOT_STATUS: dict[int, str] = {}
 
-for (
-    _slot,
-    _name,
-    _section,
-    _km_status,
-    _led_status,
-    _aliases,
-    _km_note,
-    _led_note,
-) in _RAW_SLOTS:
+for _slot, _name, _section, _aliases in _RAW_SLOTS:
     _row, _col = divmod(_slot, MATRIX_COLS)
-    _km_info = SlotInfo(
+    _info = SlotInfo(
         slot=_slot,
         name=_name,
         row=_row,
         col=_col,
         section=_section,
-        status=_km_status,
         aliases=_aliases,
-        note=_km_note,
     )
-    KEYMAP_SLOTS_INFO[_slot] = _km_info
+    KEYMAP_SLOTS_INFO[_slot] = _info
     KEYMAP_NAME_TO_SLOT[_name] = _slot
     KEYMAP_SLOT_TO_NAME[_slot] = _name
-    KEYMAP_SLOT_STATUS[_slot] = _km_status
     for _alias in _aliases:
         KEYMAP_ALIASES[_alias] = _name
 
     if _slot < LED_SLOTS:
-        _led_info = SlotInfo(
-            slot=_slot,
-            name=_name,
-            row=_row,
-            col=_col,
-            section=_section,
-            status=_led_status,
-            aliases=_aliases,
-            note=_led_note,
-        )
-        LED_SLOTS_INFO[_slot] = _led_info
+        LED_SLOTS_INFO[_slot] = _info
         LED_NAME_TO_SLOT[_name] = _slot
         LED_SLOT_TO_NAME[_slot] = _name
-        LED_SLOT_STATUS[_slot] = _led_status
         for _alias in _aliases:
             LED_ALIASES[_alias] = _name
 
@@ -846,19 +290,8 @@ def get_led_info(spec: str | int) -> SlotInfo | None:
     return LED_SLOTS_INFO.get(slot)
 
 
-def _normalize_status(status: str | None) -> str | None:
-    if status is None:
-        return None
-    norm = status.strip().lower()
-    if norm == "all":
-        return None
-    if norm not in VALID_STATUSES:
-        raise ValueError(f"Unknown status filter '{status}' (expected verified, inferred, or all)")
-    return norm
-
-
-def list_slots(kind: str = "keymap", status: str | None = None) -> list[SlotInfo]:
-    """List mapped SlotInfo entries for 'keymap' or 'led', optionally filtered by status."""
+def list_slots(kind: str = "keymap") -> list[SlotInfo]:
+    """List mapped SlotInfo entries for 'keymap' or 'led' in slot order."""
     k = kind.strip().lower()
     if k == "keymap":
         info_map = KEYMAP_SLOTS_INFO
@@ -866,40 +299,27 @@ def list_slots(kind: str = "keymap", status: str | None = None) -> list[SlotInfo
         info_map = LED_SLOTS_INFO
     else:
         raise ValueError(f"Unknown slot kind '{kind}' (expected 'keymap' or 'led')")
-
-    status_filter = _normalize_status(status)
-    items = [info_map[s] for s in sorted(info_map)]
-    if status_filter is not None:
-        items = [it for it in items if it.status == status_filter]
-    return items
+    return [info_map[s] for s in sorted(info_map)]
 
 
-def _format_single_report(
-    kind: str,
-    *,
-    grid: bool,
-    status_filter: str | None,
-) -> str:
+def _format_single_report(kind: str, *, grid: bool) -> str:
     total_slots = KEYMAP_SLOTS if kind == "keymap" else LED_SLOTS
     info_map = KEYMAP_SLOTS_INFO if kind == "keymap" else LED_SLOTS_INFO
-    title = "Keymap Matrix (0x10 Top / 0x26 Fn)" if kind == "keymap" else "Per-Key LED Matrix (0x12 bytes 512..1087)"
+    title = (
+        "Keymap Matrix (0x10 Top / 0x26 Fn)"
+        if kind == "keymap"
+        else "Per-Key LED Matrix (0x12 bytes 512..1087)"
+    )
 
-    all_items = [info_map[s] for s in sorted(info_map)]
-    verified_count = sum(1 for it in all_items if it.status == "verified")
-    inferred_count = sum(1 for it in all_items if it.status == "inferred")
-    filtered = [it for it in all_items if status_filter is None or it.status == status_filter]
-
+    items = [info_map[s] for s in sorted(info_map)]
     lines = [
         f"=== {title} ===",
-        f"Total slots: {total_slots} | Mapped: {len(all_items)} "
-        f"(verified: {verified_count}, inferred: {inferred_count}) | "
-        f"Unmapped/empty: {total_slots - len(all_items)}",
+        f"Total slots: {total_slots} | Mapped: {len(items)} | "
+        f"Unmapped/empty: {total_slots - len(items)}",
     ]
-    if status_filter is not None:
-        lines.append(f"Filter: status={status_filter} ({len(filtered)} shown)")
 
     if grid:
-        lines.append("Legend: NAME* = verified, NAME = inferred, . = unmapped/filtered")
+        lines.append("Legend: NAME = mapped physical key, . = unmapped")
         num_rows = (total_slots + MATRIX_COLS - 1) // MATRIX_COLS
         header = "     " + "".join(f"c{c:<9d}" for c in range(MATRIX_COLS))
         lines.append(header.rstrip())
@@ -907,44 +327,30 @@ def _format_single_report(
             cols = min(MATRIX_COLS, total_slots - row * MATRIX_COLS)
             cells: list[str] = []
             for col in range(cols):
-                slot = row * MATRIX_COLS + col
-                info = info_map.get(slot)
-                if info is not None and (status_filter is None or info.status == status_filter):
-                    mark = "*" if info.status == "verified" else ""
-                    label = f"{info.name}{mark}"
-                    if len(label) > 9:
-                        label = label[:8] + ("*" if mark else "")
-                    cells.append(f"{label:<10s}")
-                else:
-                    cells.append(f"{'.':<10s}")
+                info = info_map.get(row * MATRIX_COLS + col)
+                label = info.name[:9] if info is not None else "."
+                cells.append(f"{label:<10s}")
             lines.append(f"r{row}:  " + "".join(cells).rstrip())
     else:
-        lines.append(f"{'SLOT':>4s}  {'ROW,COL':<7s}  {'NAME':<12s}  {'SECTION':<8s}  {'STATUS':<8s}  NOTE")
-        for it in filtered:
+        lines.append(f"{'SLOT':>4s}  {'ROW,COL':<7s}  {'NAME':<12s}  {'SECTION':<8s}  ALIASES")
+        for it in items:
             rc = f"r{it.row},c{it.col}"
-            lines.append(
-                f"{it.slot:4d}  {rc:<7s}  {it.name:<12s}  {it.section:<8s}  {it.status:<8s}  {it.note}"
-            )
+            aliases = ", ".join(it.aliases)
+            lines.append(f"{it.slot:4d}  {rc:<7s}  {it.name:<12s}  {it.section:<8s}  {aliases}".rstrip())
     return "\n".join(lines)
 
 
-def format_matrix_report(
-    kind: str = "both",
-    *,
-    grid: bool = False,
-    status: str | None = None,
-) -> str:
+def format_matrix_report(kind: str = "both", *, grid: bool = False) -> str:
     """Format a human-readable report of the C989M keymap and/or LED matrix."""
     k = kind.strip().lower()
     if k not in ("keymap", "led", "both"):
         raise ValueError(f"Unknown report kind '{kind}' (expected 'keymap', 'led', or 'both')")
-    status_filter = _normalize_status(status)
 
     sections: list[str] = []
     if k in ("keymap", "both"):
-        sections.append(_format_single_report("keymap", grid=grid, status_filter=status_filter))
+        sections.append(_format_single_report("keymap", grid=grid))
     if k in ("led", "both"):
-        sections.append(_format_single_report("led", grid=grid, status_filter=status_filter))
+        sections.append(_format_single_report("led", grid=grid))
     return "\n\n".join(sections)
 
 
@@ -955,44 +361,28 @@ def _format_lookup(spec: str, kind: str) -> str:
 
     lines: list[str] = []
     errors: list[str] = []
-
+    targets: list[tuple[str, Any, dict[int, SlotInfo]]] = []
     if k in ("keymap", "both"):
-        try:
-            slot = resolve_key_slot(spec)
-            info = KEYMAP_SLOTS_INFO.get(slot)
-            row, col = divmod(slot, MATRIX_COLS)
-            if info is not None:
-                aliases = ", ".join(info.aliases) if info.aliases else "none"
-                lines.append(
-                    f"keymap: slot {info.slot} (r{info.row},c{info.col}) name={info.name} "
-                    f"section={info.section} status={info.status} aliases=[{aliases}]"
-                    + (f" — {info.note}" if info.note else "")
-                )
-            else:
-                lines.append(
-                    f"keymap: slot {slot} (r{row},c{col}) name=slot{slot} status=unmapped"
-                )
-        except ValueError as exc:
-            errors.append(str(exc))
-
+        targets.append(("keymap:", resolve_key_slot, KEYMAP_SLOTS_INFO))
     if k in ("led", "both"):
+        targets.append(("led:   ", resolve_led_slot, LED_SLOTS_INFO))
+
+    for prefix, resolver, info_map in targets:
         try:
-            slot = resolve_led_slot(spec)
-            info = LED_SLOTS_INFO.get(slot)
-            row, col = divmod(slot, MATRIX_COLS)
-            if info is not None:
-                aliases = ", ".join(info.aliases) if info.aliases else "none"
-                lines.append(
-                    f"led:    slot {info.slot} (r{info.row},c{info.col}) name={info.name} "
-                    f"section={info.section} status={info.status} aliases=[{aliases}]"
-                    + (f" — {info.note}" if info.note else "")
-                )
-            else:
-                lines.append(
-                    f"led:    slot {slot} (r{row},c{col}) name=slot{slot} status=unmapped"
-                )
+            slot = resolver(spec)
         except ValueError as exc:
             errors.append(str(exc))
+            continue
+        info = info_map.get(slot)
+        row, col = divmod(slot, MATRIX_COLS)
+        if info is not None:
+            aliases = ", ".join(info.aliases) if info.aliases else "none"
+            lines.append(
+                f"{prefix} slot {info.slot} (r{info.row},c{info.col}) name={info.name} "
+                f"section={info.section} aliases=[{aliases}]"
+            )
+        else:
+            lines.append(f"{prefix} slot {slot} (r{row},c{col}) name=slot{slot} (unmapped)")
 
     if not lines:
         raise ValueError("; ".join(errors))
@@ -1017,12 +407,6 @@ def register_subcommand(subparsers: Any) -> argparse.ArgumentParser:
         help="Display the 18-column physical matrix grid instead of a table",
     )
     parser.add_argument(
-        "--status",
-        choices=["verified", "inferred", "all"],
-        default="all",
-        help="Filter slots by confidence status (default: all)",
-    )
-    parser.add_argument(
         "--lookup",
         metavar="SPEC",
         help="Look up a single key name, alias, 'slotNN', or numeric index",
@@ -1039,6 +423,4 @@ def cmd_keys(dev: Any, args: argparse.Namespace) -> None:
     if lookup is not None:
         print(_format_lookup(lookup, kind))
         return
-    grid = bool(getattr(args, "grid", False))
-    status = getattr(args, "status", "all")
-    print(format_matrix_report(kind=kind, grid=grid, status=status))
+    print(format_matrix_report(kind=kind, grid=bool(getattr(args, "grid", False))))

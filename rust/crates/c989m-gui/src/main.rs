@@ -22,6 +22,7 @@ use eframe::egui;
 enum CliOutcome {
     Launch(AppLaunchConfig),
     Help,
+    Licenses,
     Error(String),
 }
 
@@ -49,6 +50,9 @@ where
                 config.screenshot_dir = Some(PathBuf::from(dir));
                 config.demo_mode = true;
             }
+            "--licenses" | "-L" => {
+                return CliOutcome::Licenses;
+            }
             "--help" | "-h" => {
                 return CliOutcome::Help;
             }
@@ -71,16 +75,38 @@ where
     CliOutcome::Launch(config)
 }
 
+fn usage_text() -> &'static str {
+    "Cloud Nine C989M — Native Linux Configurator\n\n\
+     Usage:\n  \
+       c989m-gui [--demo] [--screenshot-dir <dir>]\n  \
+       c989m-gui --licenses\n\n\
+     Options:\n  \
+       --demo                    Skip live USB probe and start in offline Demo Mode\n  \
+       --screenshot-dir <dir>    Capture all 9 demo UI states to PNGs and exit\n  \
+       -L, --licenses            Print embedded MIT and bundled font licenses and exit\n  \
+       -h, --help                Show this help message"
+}
+
 fn print_usage() {
-    println!(
-        "Cloud Nine C989M — Native Linux Configurator\n\n\
-         Usage:\n  \
-           c989m-gui [--demo] [--screenshot-dir <dir>]\n\n\
-         Options:\n  \
-           --demo                    Skip live USB probe and start in offline Demo Mode\n  \
-           --screenshot-dir <dir>    Capture all 8 demo UI states to PNGs and exit\n  \
-           -h, --help                Show this help message"
-    );
+    println!("{}", usage_text());
+}
+
+fn format_licenses() -> String {
+    format!(
+        "================================================================================\n\
+         Cloud Nine C989M — Native Linux Configurator (c989m-gui v{})\n\
+         Project License (MIT)\n\
+         ================================================================================\n\
+         {}\n\n\
+         {}",
+        env!("CARGO_PKG_VERSION"),
+        state::EMBEDDED_MIT_LICENSE.trim_end(),
+        state::EMBEDDED_FONT_LICENSES.trim_end(),
+    )
+}
+
+fn print_licenses() {
+    println!("{}", format_licenses());
 }
 
 fn main() -> ExitCode {
@@ -88,6 +114,10 @@ fn main() -> ExitCode {
         CliOutcome::Launch(cfg) => cfg,
         CliOutcome::Help => {
             print_usage();
+            return ExitCode::SUCCESS;
+        }
+        CliOutcome::Licenses => {
+            print_licenses();
             return ExitCode::SUCCESS;
         }
         CliOutcome::Error(msg) => {
@@ -134,7 +164,7 @@ mod tests {
     }
 
     #[test]
-    fn cli_parses_default_demo_and_screenshot_dir() {
+    fn main_cli_parses_default_demo_and_screenshot_dir() {
         match parse_cli_args(args(&["c989m-gui"])) {
             CliOutcome::Launch(cfg) => {
                 assert!(!cfg.demo_mode);
@@ -175,5 +205,35 @@ mod tests {
             parse_cli_args(args(&["c989m-gui", "--help"])),
             CliOutcome::Help
         ));
+        assert!(matches!(
+            parse_cli_args(args(&["c989m-gui", "-h"])),
+            CliOutcome::Help
+        ));
+    }
+
+    #[test]
+    fn main_cli_parses_licenses_flags_and_formats_embedded_mit_and_font_notices() {
+        assert!(matches!(
+            parse_cli_args(args(&["c989m-gui", "--licenses"])),
+            CliOutcome::Licenses
+        ));
+        assert!(matches!(
+            parse_cli_args(args(&["c989m-gui", "-L"])),
+            CliOutcome::Licenses
+        ));
+        assert!(matches!(
+            parse_cli_args(args(&["c989m-gui", "--demo", "--licenses"])),
+            CliOutcome::Licenses
+        ));
+
+        let help = usage_text();
+        assert!(help.contains("-L, --licenses"));
+        assert!(help.contains("9 demo UI states"));
+
+        let licenses = format_licenses();
+        assert!(licenses.contains("MIT License"));
+        assert!(licenses.contains("Fira Sans"));
+        assert!(licenses.contains("SIL OPEN FONT LICENSE Version 1.1"));
+        assert!(licenses.contains("DejaVu Sans Mono"));
     }
 }

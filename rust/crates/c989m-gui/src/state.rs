@@ -8,17 +8,28 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use c989m_core::{
-    Brightness, DeviceDiff, DeviceTables, HostDiagnostics, KEYMAP_SLOTS, KeyBinding, KeySlot,
-    LED_SLOTS, LedSlot, LightMode, LightRecord, LightingZone, ProbeGroup, ProfileEntry,
-    ProfileFormat, ProfileLibrary, ProfileMeta, RestoreReport, Rgb, Speed, TableId, WheelFunc,
-    WheelSlotIndex, backup, codec, diff, probe, profile,
+    BcdVersion, Brightness, DeviceDiff, DeviceInfoReport, DeviceTables, FACTORY_TABLE_TAIL_OFFSETS,
+    FIRMWARE_IMAGE_SIZE, FIRMWARE_TOTAL_PAGES, FirmwareContainerFormat, FirmwareInspection,
+    FirmwarePhase, FirmwareUpdateReport, HostDiagnostics, KEYMAP_SLOTS, KeyBinding, KeySlot,
+    LED_SLOTS, LedSlot, LightMode, LightRecord, LightingZone, OEM_ENTER_ISP_MAGIC, PID_C989M,
+    ProbeGroup, ProfileEntry, ProfileFormat, ProfileLibrary, ProfileMeta, RestoreReport, Rgb,
+    SONIX_CS1_FOOTER_LE, SharedFirmwareImage, Speed, TAIL_MAGIC, TableId, VID_SONIX, WheelFunc,
+    WheelSlotIndex, backup, codec, diff, firmware, probe, profile,
 };
 
 use crate::worker::{DialogResult, WorkerCmd, WorkerEvent};
+
+/// Compile-time embedded project MIT License (`LICENSE`).
+#[allow(dead_code)]
+pub const EMBEDDED_MIT_LICENSE: &str = include_str!("../../../../LICENSE");
+/// Compile-time embedded bundled font notices (`Fira Sans` `SIL OFL-1.1` + `DejaVu Sans Mono`).
+#[allow(dead_code)]
+pub const EMBEDDED_FONT_LICENSES: &str = include_str!("../../../assets/fonts/LICENSES.txt");
 
 /// Primary navigation rail tabs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -97,12 +108,109 @@ impl KeyLayer {
 pub enum ConnectionMode {
     /// Initial device discovery / read in progress.
     Connecting,
-    /// Live Cloud Nine C989M (`0c45:8006`) connected via `hidraw`.
+    /// Live Cloud Nine C989M (`0c45:8006` `if00`) connected via `hidraw`.
     Live,
+    /// Cold-boot SONiX `SN32F248B` Mask-ROM ISP recovery mode (`0c45:7040` `if00`).
+    BootRomRecovery,
     /// Offline Demo Mode backed by bundled `backups/*.bin` fixtures.
     Demo,
     /// Previously connected hardware disconnected or unavailable.
     Disconnected,
+}
+
+/// Live or Demo runtime firmware identity queried via `04 05` + USB `bcdDevice`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirmwareInfo {
+    /// Runtime `04 05` BCD firmware version (e.g. `BcdVersion(0x0182)` -> `"1.82"`).
+    pub bcd_version: BcdVersion,
+    /// Optional USB descriptor `bcdDevice` cross-check.
+    pub usb_bcd: Option<BcdVersion>,
+    /// USB Vendor ID (`0x0C45`).
+    pub vid: u16,
+    /// USB Product ID (`0x8006`).
+    pub pid: u16,
+}
+
+impl FirmwareInfo {
+    /// Canonical retail C989M `v1.82` firmware metadata used in Demo Mode.
+    pub const fn demo_v1_82() -> Self {
+        Self {
+            bcd_version: BcdVersion::V1_82,
+            usb_bcd: Some(BcdVersion::V1_82),
+            vid: VID_SONIX,
+            pid: PID_C989M,
+        }
+    }
+
+    /// Construct [`FirmwareInfo`] from a runtime [`DeviceInfoReport`].
+    pub const fn from_report(report: DeviceInfoReport) -> Self {
+        Self {
+            bcd_version: report.bcd_version,
+            usb_bcd: report.usb_bcd_device,
+            vid: report.vid,
+            pid: report.pid,
+        }
+    }
+}
+
+/// Pre-flight inspected firmware container staged in `System -> Firmware Update & Recovery`.
+#[derive(Debug, Clone)]
+pub struct StagedFirmwarePackage {
+    /// Path to the user-selected `.exe`, `.hex`, or `.bin` firmware container.
+    pub path: PathBuf,
+    /// Offline `SR-7` structural and authenticity inspection report.
+    pub inspection: FirmwareInspection,
+    /// Decoded `0x00`-filled `64 KiB` image (`Some(_)` iff `inspection.valid == true`).
+    pub image: Option<SharedFirmwareImage>,
+}
+
+/// Lifecycle state of the dedicated non-skippable Firmware Flash Confirmation & Progress Modal.
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub enum FirmwareFlashState {
+    /// Firmware Flash Modal is closed.
+    Idle,
+    /// Pre-start confirmation state (never bypassed by `skip_apply_confirm`).
+    Confirming,
+    /// Active locked 10-stage ISP programming state (`SR-11`).
+    Running {
+        /// Current 6-step milestone phase.
+        phase: FirmwarePhase,
+        /// Completed `64 B` page count (`0..=1,024`).
+        page: usize,
+        /// Total `64 B` pages (`1,024`).
+        total_pages: usize,
+        /// Pre-flash 5-table backup directory, if written/selected.
+        backup_dir: Option<PathBuf>,
+        /// Timestamp when the flash transaction started.
+        started_at: Instant,
+    },
+    /// `SR-10` pre-`0x07` hold state keeping MCU live in Mask-ROM ISP mode for immediate retry.
+    HeldInBootRom {
+        /// Expected 16-bit LE halfword checksum.
+        expected_checksum: u16,
+        /// Actual Mask-ROM checksum, if readable.
+        actual_checksum: Option<u16>,
+        /// Human-readable reason `0x07` reboot was withheld.
+        detail: String,
+        /// Preserved pre-flash backup directory, if any.
+        backup_dir: Option<PathBuf>,
+    },
+    /// Completed firmware update or BootROM recovery summary.
+    Completed(FirmwareUpdateReport),
+}
+
+#[allow(dead_code)]
+impl FirmwareFlashState {
+    /// Returns `true` whenever the Firmware Flash Modal should be rendered.
+    pub const fn is_modal_open(&self) -> bool {
+        !matches!(self, Self::Idle)
+    }
+
+    /// Returns `true` while an active ISP flash transaction is running (`SR-11` lock active).
+    pub const fn is_running(&self) -> bool {
+        matches!(self, Self::Running { .. })
+    }
 }
 
 /// Active background HID task progress shown in the top progress strip.
@@ -181,11 +289,16 @@ pub enum AppEffect {
     OpenBackupDirDialog,
     /// Open the non-blocking native folder picker for backup restore.
     OpenRestoreSourceDialog,
+    /// Open the non-blocking native `.exe` / `.hex` / `.bin` firmware file picker.
+    OpenFirmwareFileDialog,
+    /// Open the non-blocking native folder picker for post-BootROM-recovery backup restore.
+    OpenFirmwareRestoreDirDialog,
     /// Copy text to the system clipboard via `egui::Context::copy_text`.
     CopyToClipboard(String),
 }
 
 /// Unidirectional UI actions emitted by views and hardware widgets.
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub enum UiAction {
     /// Switch active navigation tab.
@@ -348,6 +461,26 @@ pub enum UiAction {
     RestoreProbeLighting,
     /// Re-run read-only Linux USB / `udev` / `HID-BPF` diagnostics.
     RunDiagnostics,
+    /// Open a non-blocking native file picker to select a `.exe`, `.hex`, or `.bin` firmware package.
+    RequestSelectFirmwareFile,
+    /// Clear the currently staged firmware package in the System view.
+    ClearStagedFirmware,
+    /// Toggle automatic 5-table preservation (`true` = preserve & restore, `false` = `--factory-defaults`).
+    SetFirmwarePreserveConfig(bool),
+    /// Open a non-blocking folder picker to choose a backup folder for `0c45:7040` BootROM recovery.
+    RequestSelectFirmwareRestoreDir,
+    /// Clear the optional post-recovery backup folder selection.
+    ClearFirmwareRestoreDir,
+    /// Open the non-skippable Firmware Flash Confirmation Modal.
+    OpenFirmwareModal,
+    /// Close the Firmware Flash Modal (ignored while `FirmwareFlashState::Running`).
+    CloseFirmwareModal,
+    /// Confirm and start the 10-stage firmware update or BootROM recovery transaction.
+    ConfirmStartFirmwareUpdate,
+    /// Retry programming directly in Mask-ROM ISP mode from `FirmwareFlashState::HeldInBootRom`.
+    RetryFirmwareInBootRom,
+    /// Show or hide the embedded MIT & Font Licenses modal in `System -> About`.
+    SetShowLicenseModal(bool),
     /// Copy text to the system clipboard and display a confirmation toast.
     CopyText(String),
 }
@@ -567,8 +700,22 @@ pub struct AppState {
     pub key_palette_tab: KeyPaletteTab,
     /// Active modifier chord bitmask in the Layout view.
     pub chord_mods: u8,
+    /// Live or Demo firmware identity (`Some(v1.82)` in `Live`/`Demo`, `None` in `BootRomRecovery`).
+    pub firmware_info: Option<FirmwareInfo>,
+    /// Pre-flight inspected firmware package staged for update or recovery.
+    pub staged_firmware: Option<StagedFirmwarePackage>,
+    /// Preserve & restore all 5 user tables across runtime firmware updates (default `true`).
+    pub firmware_preserve_config: bool,
+    /// Optional backup folder to restore after cold-boot `0c45:7040` BootROM recovery.
+    pub firmware_restore_dir: Option<PathBuf>,
+    /// Lifecycle state of the dedicated Firmware Flash Confirmation & Progress Modal.
+    pub firmware_flash: FirmwareFlashState,
+    /// Whether the embedded MIT & Font Licenses viewer modal is open.
+    pub show_license_modal: bool,
     /// Optional profile library root override (used by headless unit tests).
     profile_library_override: Option<PathBuf>,
+    /// Optional firmware backups root override (used by headless unit tests).
+    fw_backups_root_override: Option<PathBuf>,
     /// Optional path for persisted GUI preferences (`None` disables disk writes, e.g. screenshot mode / tests).
     prefs_path: Option<PathBuf>,
     /// Coalescing tracker for continuous HSV color wheel drags.
@@ -622,7 +769,14 @@ impl AppState {
             pending_restore_force_all: false,
             key_palette_tab: KeyPaletteTab::Standard,
             chord_mods: 0,
+            firmware_info: Some(FirmwareInfo::demo_v1_82()),
+            staged_firmware: None,
+            firmware_preserve_config: true,
+            firmware_restore_dir: None,
+            firmware_flash: FirmwareFlashState::Idle,
+            show_license_modal: false,
             profile_library_override: None,
+            fw_backups_root_override: None,
             prefs_path: None,
             last_continuous_edit: None,
         }
@@ -633,6 +787,7 @@ impl AppState {
         let mut state = Self::new_demo();
         state.connection = ConnectionMode::Connecting;
         state.connection_detail = Some("Discovering C989M (0c45:8006)...".to_owned());
+        state.firmware_info = None;
         state.probe_active_backup = None;
         state.probe_backup_mode = None;
         state.prev_connection = None;
@@ -659,13 +814,20 @@ impl AppState {
         match mode {
             ConnectionMode::Live => Some(probe::default_backup_path()),
             ConnectionMode::Demo => Some(probe::demo_backup_path()),
-            ConnectionMode::Connecting | ConnectionMode::Disconnected => None,
+            ConnectionMode::Connecting
+            | ConnectionMode::BootRomRecovery
+            | ConnectionMode::Disconnected => None,
         }
     }
 
-    /// Returns `true` when connected to an active Live or Demo backend.
+    /// Returns `true` when connected to an active runtime Live or Demo backend.
     pub const fn is_connected(&self) -> bool {
         matches!(self.connection, ConnectionMode::Live | ConnectionMode::Demo)
+    }
+
+    /// Returns `true` while an active firmware ISP flash transaction is running (`SR-11`).
+    pub const fn is_firmware_running(&self) -> bool {
+        self.firmware_flash.is_running()
     }
 
     fn preserve_staged_edits_to_undo(&mut self, reason: &str) {
@@ -679,37 +841,163 @@ impl AppState {
         }
     }
 
+    /// Handle a window close request (`SR-11`): returns `true` when window close MUST be cancelled
+    /// (`ViewportCommand::CancelClose`) because a firmware flash transaction is running.
+    pub fn handle_close_request(&mut self) -> bool {
+        const LOCKED_TITLE: &str = "Firmware update in progress";
+        if !self.is_firmware_running() {
+            return false;
+        }
+        if self.toasts.last().is_none_or(|t| t.title != LOCKED_TITLE) {
+            self.push_toast(
+                ToastTone::Warning,
+                LOCKED_TITLE,
+                Some(
+                    "Do not close the window or unplug the keyboard until flash programming completes."
+                        .to_owned(),
+                ),
+            );
+        }
+        true
+    }
+
+    const fn is_blocked_while_firmware_running(action: &UiAction) -> bool {
+        match action {
+            UiAction::DismissToast(_) | UiAction::CopyText(_) => false,
+            UiAction::SelectTab(_)
+            | UiAction::SelectLayer(_)
+            | UiAction::SelectKeyPaletteTab(_)
+            | UiAction::SetChordMods(_)
+            | UiAction::OpenApplyModal
+            | UiAction::CloseApplyModal
+            | UiAction::OpenSetupModal
+            | UiAction::CloseSetupModal
+            | UiAction::SelectKeySlot(_)
+            | UiAction::SelectWheelSlot(_)
+            | UiAction::SetBrushColor(_)
+            | UiAction::BeginPaintStroke
+            | UiAction::PaintKeyLed { .. }
+            | UiAction::PaintLightingZone { .. }
+            | UiAction::InvertLightingZone
+            | UiAction::ClearAllPerKeyLeds
+            | UiAction::SetKeyBinding { .. }
+            | UiAction::ResetLayerToDefaults(_)
+            | UiAction::SelectLightMode(_)
+            | UiAction::SetLightingColor(_)
+            | UiAction::SetLightingRainbow(_)
+            | UiAction::SetLightingBrightness(_)
+            | UiAction::SetLightingSpeed(_)
+            | UiAction::SetWheelFunc { .. }
+            | UiAction::SetWheelColor { .. }
+            | UiAction::Undo
+            | UiAction::DiscardChanges
+            | UiAction::SetVerifyReadback(_)
+            | UiAction::SetSkipApplyConfirm(_)
+            | UiAction::RefreshProfiles
+            | UiAction::LoadProfileFile(_)
+            | UiAction::NewProfile { .. }
+            | UiAction::UpdateProfile(_)
+            | UiAction::DuplicateProfile { .. }
+            | UiAction::RenameProfile { .. }
+            | UiAction::DeleteProfile(_)
+            | UiAction::RequestImportProfile
+            | UiAction::RequestExportProfile(_)
+            | UiAction::ConnectLive
+            | UiAction::SwitchToDemo
+            | UiAction::RefreshDevice
+            | UiAction::ApplyStagedChanges { .. }
+            | UiAction::RequestBackupAll
+            | UiAction::RequestRestoreBackup
+            | UiAction::CancelRestorePreview
+            | UiAction::SetRestoreForceAll(_)
+            | UiAction::ConfirmRestoreBackup { .. }
+            | UiAction::SelectProbeGroup(_)
+            | UiAction::SelectProbeBatch(_)
+            | UiAction::SetProbeBrightness(_)
+            | UiAction::LightProbeBatch
+            | UiAction::RestoreProbeLighting
+            | UiAction::RunDiagnostics
+            | UiAction::RequestSelectFirmwareFile
+            | UiAction::ClearStagedFirmware
+            | UiAction::SetFirmwarePreserveConfig(_)
+            | UiAction::RequestSelectFirmwareRestoreDir
+            | UiAction::ClearFirmwareRestoreDir
+            | UiAction::OpenFirmwareModal
+            | UiAction::CloseFirmwareModal
+            | UiAction::ConfirmStartFirmwareUpdate
+            | UiAction::RetryFirmwareInBootRom
+            | UiAction::SetShowLicenseModal(_) => true,
+        }
+    }
+
     const fn is_blocked_while_busy(action: &UiAction) -> bool {
-        matches!(
-            action,
+        match action {
             UiAction::CloseApplyModal
-                | UiAction::BeginPaintStroke
-                | UiAction::PaintKeyLed { .. }
-                | UiAction::PaintLightingZone { .. }
-                | UiAction::InvertLightingZone
-                | UiAction::ClearAllPerKeyLeds
-                | UiAction::SetKeyBinding { .. }
-                | UiAction::ResetLayerToDefaults(_)
-                | UiAction::SelectLightMode(_)
-                | UiAction::SetLightingColor(_)
-                | UiAction::SetLightingRainbow(_)
-                | UiAction::SetLightingBrightness(_)
-                | UiAction::SetLightingSpeed(_)
-                | UiAction::SetWheelFunc { .. }
-                | UiAction::SetWheelColor { .. }
-                | UiAction::Undo
-                | UiAction::DiscardChanges
-                | UiAction::SetVerifyReadback(_)
-                | UiAction::SetSkipApplyConfirm(_)
-                | UiAction::LoadProfileFile(_)
-                | UiAction::NewProfile { .. }
-                | UiAction::UpdateProfile(_)
-                | UiAction::DuplicateProfile { .. }
-                | UiAction::RenameProfile { .. }
-                | UiAction::DeleteProfile(_)
-                | UiAction::RequestImportProfile
-                | UiAction::SetRestoreForceAll(_)
-        )
+            | UiAction::BeginPaintStroke
+            | UiAction::PaintKeyLed { .. }
+            | UiAction::PaintLightingZone { .. }
+            | UiAction::InvertLightingZone
+            | UiAction::ClearAllPerKeyLeds
+            | UiAction::SetKeyBinding { .. }
+            | UiAction::ResetLayerToDefaults(_)
+            | UiAction::SelectLightMode(_)
+            | UiAction::SetLightingColor(_)
+            | UiAction::SetLightingRainbow(_)
+            | UiAction::SetLightingBrightness(_)
+            | UiAction::SetLightingSpeed(_)
+            | UiAction::SetWheelFunc { .. }
+            | UiAction::SetWheelColor { .. }
+            | UiAction::Undo
+            | UiAction::DiscardChanges
+            | UiAction::SetVerifyReadback(_)
+            | UiAction::SetSkipApplyConfirm(_)
+            | UiAction::LoadProfileFile(_)
+            | UiAction::NewProfile { .. }
+            | UiAction::UpdateProfile(_)
+            | UiAction::DuplicateProfile { .. }
+            | UiAction::RenameProfile { .. }
+            | UiAction::DeleteProfile(_)
+            | UiAction::RequestImportProfile
+            | UiAction::SetRestoreForceAll(_)
+            | UiAction::RequestSelectFirmwareFile
+            | UiAction::ClearStagedFirmware
+            | UiAction::SetFirmwarePreserveConfig(_)
+            | UiAction::RequestSelectFirmwareRestoreDir
+            | UiAction::ClearFirmwareRestoreDir
+            | UiAction::OpenFirmwareModal
+            | UiAction::ConfirmStartFirmwareUpdate
+            | UiAction::RetryFirmwareInBootRom => true,
+            UiAction::SelectTab(_)
+            | UiAction::SelectLayer(_)
+            | UiAction::SelectKeyPaletteTab(_)
+            | UiAction::SetChordMods(_)
+            | UiAction::OpenApplyModal
+            | UiAction::OpenSetupModal
+            | UiAction::CloseSetupModal
+            | UiAction::DismissToast(_)
+            | UiAction::SelectKeySlot(_)
+            | UiAction::SelectWheelSlot(_)
+            | UiAction::SetBrushColor(_)
+            | UiAction::RefreshProfiles
+            | UiAction::RequestExportProfile(_)
+            | UiAction::ConnectLive
+            | UiAction::SwitchToDemo
+            | UiAction::RefreshDevice
+            | UiAction::ApplyStagedChanges { .. }
+            | UiAction::RequestBackupAll
+            | UiAction::RequestRestoreBackup
+            | UiAction::CancelRestorePreview
+            | UiAction::ConfirmRestoreBackup { .. }
+            | UiAction::SelectProbeGroup(_)
+            | UiAction::SelectProbeBatch(_)
+            | UiAction::SetProbeBrightness(_)
+            | UiAction::LightProbeBatch
+            | UiAction::RestoreProbeLighting
+            | UiAction::RunDiagnostics
+            | UiAction::CloseFirmwareModal
+            | UiAction::SetShowLicenseModal(_)
+            | UiAction::CopyText(_) => false,
+        }
     }
 
     /// Bind and load persisted GUI preferences from `path` (gracefully falling back to defaults if absent).
@@ -751,6 +1039,20 @@ impl AppState {
         self
     }
 
+    /// Override the firmware backups root directory (for isolated headless BootROM recovery tests).
+    #[cfg(test)]
+    pub fn with_fw_backups_root(mut self, root: PathBuf) -> Self {
+        self.fw_backups_root_override = Some(root);
+        self
+    }
+
+    fn latest_fw_backup_dir(&self) -> Option<PathBuf> {
+        self.fw_backups_root_override.as_deref().map_or_else(
+            backup::latest_fw_backup_dir,
+            backup::latest_fw_backup_dir_in,
+        )
+    }
+
     /// Recompute `cached_diff` from `snapshot` vs `working`.
     pub fn recompute_diff(&mut self) {
         self.cached_diff = diff::diff_device(&self.snapshot, &self.working);
@@ -787,9 +1089,9 @@ impl AppState {
         !self.undo_stack.is_empty()
     }
 
-    /// Returns `true` while a background HID transfer is running.
+    /// Returns `true` while a background HID transfer or active firmware flash is running.
     pub const fn is_busy(&self) -> bool {
-        self.busy.is_some()
+        self.busy.is_some() || self.firmware_flash.is_running()
     }
 
     /// Return the decoded active lighting record from `working.lighting()`.
@@ -929,6 +1231,77 @@ impl AppState {
         self.recompute_diff();
     }
 
+    /// Construct a deterministic `0x00`-filled `64 KiB` C989M `v1.82` (`0x7855`) firmware image on the heap.
+    pub(crate) fn synthetic_v1_82_firmware_image() -> Option<SharedFirmwareImage> {
+        let mut buf = vec![0u8; FIRMWARE_IMAGE_SIZE];
+        buf[0..4].copy_from_slice(&0x2000_1658u32.to_le_bytes());
+        buf[4..8].copy_from_slice(&0x0000_5B41u32.to_le_bytes());
+        buf[0x149C..0x14A4].copy_from_slice(&OEM_ENTER_ISP_MAGIC);
+        buf[0x5EF2..0x5F04].copy_from_slice(&[
+            0x12, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x40, 0x45, 0x0C, 0x06, 0x80, 0x82, 0x01,
+            0x01, 0x02, 0x00, 0x01,
+        ]);
+        buf[0x9000..0x900C].copy_from_slice(&[
+            0x40, 0x30, 0x00, 0x00, 0x45, 0x0C, 0x06, 0x80, 0x82, 0x01, 0xFF, 0xFF,
+        ]);
+        let demo = DeviceTables::demo_baseline();
+        for (id, offset) in firmware::FLASH_TABLE_OFFSETS {
+            let table_bytes = demo.table(id);
+            buf[offset..offset + table_bytes.len()].copy_from_slice(table_bytes);
+        }
+        for &off in &FACTORY_TABLE_TAIL_OFFSETS {
+            buf[off..off + 2].copy_from_slice(&TAIL_MAGIC);
+        }
+        buf[0xFFFC..0x10000].copy_from_slice(&SONIX_CS1_FOOTER_LE);
+        let (words, _) = buf.as_chunks::<2>();
+        let current = words.iter().fold(0u16, |acc, pair| {
+            acc.wrapping_add(u16::from_le_bytes(*pair))
+        });
+        let adjust = 0x7855u16.wrapping_sub(current);
+        buf[0x0100..0x0102].copy_from_slice(&adjust.to_le_bytes());
+        firmware::shared_image_from_slice(&buf)
+    }
+
+    /// Stage a verified `C989_FW_Upgrade_V1.82.exe` (`v1.82` / `0x7855`) package in
+    /// [`FirmwareFlashState::Confirming`] on [`NavTab::System`] for `--screenshot-dir` (`firmware_modal.png`).
+    pub fn stage_screenshot_firmware_modal(&mut self) {
+        self.reset_to_clean_demo();
+        self.connection = ConnectionMode::Demo;
+        self.connection_detail = Some("Offline Demo Mode".to_owned());
+        self.firmware_info = Some(FirmwareInfo::demo_v1_82());
+        self.firmware_preserve_config = true;
+        self.firmware_restore_dir = None;
+        self.staged_firmware = Some(StagedFirmwarePackage {
+            path: PathBuf::from("C989_FW_Upgrade_V1.82.exe"),
+            inspection: FirmwareInspection {
+                valid: true,
+                container_format: FirmwareContainerFormat::Pe32Exe,
+                source_member: Some("Settings\\FWFiles\\SN32F240B_32.hex".to_owned()),
+                chip_name: "SN32F248B".to_owned(),
+                image_size: FIRMWARE_IMAGE_SIZE,
+                usb_vid: Some(VID_SONIX),
+                usb_pid: Some(PID_C989M),
+                bcd_version: Some(BcdVersion::V1_82),
+                sha256: "f1ab212de3f3bce2be603497ca47c53b86570f7f9e8122940cd10ee11f320c1d"
+                    .to_owned(),
+                halfword_checksum16: 0x7855,
+                initial_sp: 0x2000_1658,
+                reset_handler: 0x0000_5B41,
+                start_linear_address: Some(0x0000_00C1),
+                vectors_ok: true,
+                descriptor_ok: true,
+                enter_isp_magic_ok: true,
+                factory_tails_ok: true,
+                cs1_footer_ok: true,
+                errors: Vec::new(),
+                warnings: Vec::new(),
+            },
+            image: Self::synthetic_v1_82_firmware_image(),
+        });
+        self.active_tab = NavTab::System;
+        self.firmware_flash = FirmwareFlashState::Confirming;
+    }
+
     fn profile_library(&self) -> Result<ProfileLibrary, c989m_core::ProfileError> {
         self.profile_library_override
             .as_ref()
@@ -962,6 +1335,10 @@ impl AppState {
     pub fn reduce(&mut self, action: UiAction) -> Vec<AppEffect> {
         let mut effects = Vec::new();
 
+        if self.is_firmware_running() && Self::is_blocked_while_firmware_running(&action) {
+            return effects;
+        }
+
         if self.is_busy() && Self::is_blocked_while_busy(&action) {
             return effects;
         }
@@ -981,7 +1358,18 @@ impl AppState {
                 self.chord_mods = mods;
             }
             UiAction::OpenApplyModal => {
-                self.show_apply_modal = true;
+                if self.connection == ConnectionMode::BootRomRecovery {
+                    self.push_toast(
+                        ToastTone::Warning,
+                        "BootROM Recovery Mode active (0c45:7040)",
+                        Some(
+                            "Recover keyboard firmware in System before applying runtime tables."
+                                .to_owned(),
+                        ),
+                    );
+                } else {
+                    self.show_apply_modal = true;
+                }
             }
             UiAction::CloseApplyModal => {
                 self.show_apply_modal = false;
@@ -1288,7 +1676,16 @@ impl AppState {
                 }
             }
             UiAction::RefreshDevice => {
-                if !self.is_busy() {
+                if self.connection == ConnectionMode::BootRomRecovery {
+                    self.push_toast(
+                        ToastTone::Warning,
+                        "BootROM Recovery Mode active (0c45:7040)",
+                        Some(
+                            "Runtime flash tables are unavailable until firmware is programmed."
+                                .to_owned(),
+                        ),
+                    );
+                } else if !self.is_busy() {
                     self.busy = Some(BusyProgress {
                         label: "Reading tables from device...".to_owned(),
                         step: 0,
@@ -1303,6 +1700,15 @@ impl AppState {
                         ToastTone::Warning,
                         "Transfer already running",
                         Some("Wait for the current transfer to finish.".to_owned()),
+                    );
+                } else if self.connection == ConnectionMode::BootRomRecovery {
+                    self.push_toast(
+                        ToastTone::Warning,
+                        "BootROM Recovery Mode active (0c45:7040)",
+                        Some(
+                            "Recover keyboard firmware in System before applying runtime tables."
+                                .to_owned(),
+                        ),
                     );
                 } else if !self.is_connected() {
                     self.push_toast(
@@ -1397,8 +1803,7 @@ impl AppState {
                 self.probe_batch_index = 0;
             }
             UiAction::SelectProbeBatch(idx) => {
-                let count =
-                    probe::build_probe_batches(self.probe_group, 6, false).map_or(0, |b| b.len());
+                let count = probe::build_probe_batches(self.probe_group, 6).map_or(0, |b| b.len());
                 self.probe_batch_index = if count == 0 {
                     0
                 } else {
@@ -1421,7 +1826,7 @@ impl AppState {
                         );
                         return effects;
                     };
-                    match probe::build_probe_batches(self.probe_group, 6, false) {
+                    match probe::build_probe_batches(self.probe_group, 6) {
                         Ok(batches) => {
                             if let Some(batch) = batches.get(self.probe_batch_index).cloned() {
                                 let backup_path = if self.probe_backup_mode == Some(self.connection)
@@ -1507,6 +1912,97 @@ impl AppState {
             UiAction::RunDiagnostics => {
                 effects.push(AppEffect::Worker(WorkerCmd::RunDiagnostics));
             }
+            UiAction::RequestSelectFirmwareFile => {
+                if !self.is_busy() && !self.is_firmware_running() {
+                    effects.push(AppEffect::OpenFirmwareFileDialog);
+                }
+            }
+            UiAction::ClearStagedFirmware => {
+                if !self.is_firmware_running() {
+                    self.staged_firmware = None;
+                    self.firmware_flash = FirmwareFlashState::Idle;
+                }
+            }
+            UiAction::SetFirmwarePreserveConfig(preserve) => {
+                if !self.is_firmware_running() {
+                    self.firmware_preserve_config = preserve;
+                }
+            }
+            UiAction::RequestSelectFirmwareRestoreDir => {
+                if !self.is_busy() && !self.is_firmware_running() {
+                    effects.push(AppEffect::OpenFirmwareRestoreDirDialog);
+                }
+            }
+            UiAction::ClearFirmwareRestoreDir => {
+                if !self.is_firmware_running() {
+                    self.firmware_restore_dir = None;
+                }
+            }
+            UiAction::OpenFirmwareModal => {
+                if !self.is_busy()
+                    && !self.is_firmware_running()
+                    && self
+                        .staged_firmware
+                        .as_ref()
+                        .is_some_and(|pkg| pkg.inspection.valid && pkg.image.is_some())
+                {
+                    self.firmware_flash = FirmwareFlashState::Confirming;
+                }
+            }
+            UiAction::CloseFirmwareModal => {
+                if !self.is_firmware_running() {
+                    self.firmware_flash = FirmwareFlashState::Idle;
+                }
+            }
+            UiAction::ConfirmStartFirmwareUpdate => {
+                if !self.is_busy()
+                    && !self.is_firmware_running()
+                    && let Some(pkg) = &self.staged_firmware
+                    && pkg.inspection.valid
+                    && let Some(image) = &pkg.image
+                {
+                    self.firmware_flash = FirmwareFlashState::Running {
+                        phase: FirmwarePhase::BackingUpTables,
+                        page: 0,
+                        total_pages: FIRMWARE_TOTAL_PAGES,
+                        backup_dir: self.firmware_restore_dir.clone(),
+                        started_at: Instant::now(),
+                    };
+                    effects.push(AppEffect::Worker(WorkerCmd::StartFirmwareUpdate {
+                        path: pkg.path.clone(),
+                        image: Arc::clone(image),
+                        expected_checksum: pkg.inspection.halfword_checksum16,
+                        preserve_config: self.firmware_preserve_config,
+                        restore_from: self.firmware_restore_dir.clone(),
+                    }));
+                }
+            }
+            UiAction::RetryFirmwareInBootRom => {
+                if let FirmwareFlashState::HeldInBootRom { backup_dir, .. } = &self.firmware_flash
+                    && let Some(pkg) = &self.staged_firmware
+                    && let Some(image) = &pkg.image
+                {
+                    let preserved_dir = backup_dir.clone();
+                    self.firmware_flash = FirmwareFlashState::Running {
+                        phase: FirmwarePhase::HandshakingAndErasing,
+                        page: 0,
+                        total_pages: FIRMWARE_TOTAL_PAGES,
+                        backup_dir: preserved_dir.clone(),
+                        started_at: Instant::now(),
+                    };
+                    effects.push(AppEffect::Worker(WorkerCmd::RetryBootRomFlash {
+                        image: Arc::clone(image),
+                        expected_checksum: pkg.inspection.halfword_checksum16,
+                        preserve_config: self.firmware_preserve_config,
+                        backup_dir: preserved_dir,
+                    }));
+                }
+            }
+            UiAction::SetShowLicenseModal(show) => {
+                if !self.is_firmware_running() {
+                    self.show_license_modal = show;
+                }
+            }
             UiAction::CopyText(text) => {
                 effects.push(AppEffect::CopyToClipboard(text));
                 self.push_toast(ToastTone::Success, "Copied to clipboard", None);
@@ -1529,10 +2025,20 @@ impl AppState {
                 mode,
                 detail,
                 tables,
+                firmware,
             } => {
                 self.busy = None;
                 self.prev_connection = None;
                 self.connection = mode;
+                self.firmware_info = firmware;
+                if mode == ConnectionMode::BootRomRecovery {
+                    self.active_tab = NavTab::System;
+                    if self.firmware_restore_dir.is_none() {
+                        self.firmware_restore_dir = self.latest_fw_backup_dir();
+                    }
+                } else {
+                    self.firmware_restore_dir = None;
+                }
                 self.live_fallback_error = mode == ConnectionMode::Demo
                     && detail
                         .as_deref()
@@ -1791,10 +2297,112 @@ impl AppState {
                         }));
                     }
                 }
+                DialogResult::FirmwareFile(path) => {
+                    if !self.is_busy() && !self.is_firmware_running() {
+                        self.busy = Some(BusyProgress {
+                            label: "Inspecting firmware package...".to_owned(),
+                            step: 0,
+                            total: 1,
+                        });
+                        effects.push(AppEffect::Worker(WorkerCmd::InspectFirmware { path }));
+                    }
+                }
+                DialogResult::FirmwareRestoreDir(dir) => {
+                    if !self.is_firmware_running() {
+                        self.firmware_restore_dir = Some(dir);
+                    }
+                }
                 DialogResult::Cancelled => {}
             },
+            WorkerEvent::FirmwareInspected { path, result } => {
+                self.busy = None;
+                match result {
+                    Ok((inspection, image)) => {
+                        self.staged_firmware = Some(StagedFirmwarePackage {
+                            path,
+                            inspection,
+                            image,
+                        });
+                    }
+                    Err(err) => {
+                        self.staged_firmware = None;
+                        self.push_toast(ToastTone::Error, "Firmware Inspection Failed", Some(err));
+                    }
+                }
+            }
+            WorkerEvent::FirmwarePhaseProgress {
+                phase,
+                page,
+                total_pages,
+                backup_dir,
+            } => {
+                let started_at = match &self.firmware_flash {
+                    FirmwareFlashState::Running { started_at, .. } => *started_at,
+                    FirmwareFlashState::Idle
+                    | FirmwareFlashState::Confirming
+                    | FirmwareFlashState::HeldInBootRom { .. }
+                    | FirmwareFlashState::Completed(_) => Instant::now(),
+                };
+                self.firmware_flash = FirmwareFlashState::Running {
+                    phase,
+                    page,
+                    total_pages,
+                    backup_dir,
+                    started_at,
+                };
+            }
+            WorkerEvent::FirmwareHeldInBootRom {
+                expected_checksum,
+                actual_checksum,
+                detail,
+                backup_dir,
+            } => {
+                self.busy = None;
+                self.connection = ConnectionMode::BootRomRecovery;
+                self.connection_detail = Some("Mask-ROM ISP Hold (0x07 withheld)".to_owned());
+                self.firmware_info = None;
+                if self.firmware_restore_dir.is_none() {
+                    self.firmware_restore_dir.clone_from(&backup_dir);
+                }
+                self.firmware_flash = FirmwareFlashState::HeldInBootRom {
+                    expected_checksum,
+                    actual_checksum,
+                    detail,
+                    backup_dir,
+                };
+            }
+            WorkerEvent::FirmwareCompleted {
+                report,
+                tables,
+                firmware,
+            } => {
+                self.busy = None;
+                if report.simulated {
+                    self.connection = ConnectionMode::Demo;
+                    self.connection_detail = Some("Offline Demo Mode".to_owned());
+                } else {
+                    self.connection = ConnectionMode::Live;
+                    if self.connection_detail.as_deref().is_none_or(|d| {
+                        d.contains("BootROM") || d.contains("7040") || d.contains("Mask-ROM")
+                    }) {
+                        self.connection_detail = Some("Live USB HID (0c45:8006)".to_owned());
+                    }
+                }
+                self.firmware_restore_dir = None;
+                self.firmware_info = firmware;
+                self.snapshot = tables.clone();
+                self.working = tables;
+                self.undo_stack.clear();
+                self.last_continuous_edit = None;
+                self.recompute_diff();
+                self.sync_chord_mods_from_selection();
+                self.firmware_flash = FirmwareFlashState::Completed(report);
+            }
             WorkerEvent::Error { title, detail } => {
                 self.busy = None;
+                if self.firmware_flash.is_running() {
+                    self.firmware_flash = FirmwareFlashState::Confirming;
+                }
                 if self.connection == ConnectionMode::Connecting {
                     if let Some((prev_mode, prev_detail)) = self.prev_connection.take() {
                         self.connection = prev_mode;
@@ -2483,6 +3091,7 @@ mod tests {
             mode: ConnectionMode::Live,
             detail: Some("/dev/hidraw0".to_owned()),
             tables: DeviceTables::demo_baseline(),
+            firmware: Some(FirmwareInfo::demo_v1_82()),
         });
         assert_ne!(state.probe_active_backup.as_ref(), Some(&demo_backup));
         if state.probe_active_backup.is_some() {
@@ -2560,6 +3169,7 @@ mod tests {
             mode: ConnectionMode::Demo,
             detail: Some("Re-read".to_owned()),
             tables: DeviceTables::demo_baseline(),
+            firmware: Some(FirmwareInfo::demo_v1_82()),
         });
         assert!(!state.cached_diff.has_changes());
         assert!(state.can_undo());
@@ -2842,5 +3452,231 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&lib_dir);
         let _ = std::fs::remove_dir_all(&ext_dir);
+    }
+
+    #[test]
+    fn embedded_licenses_and_bootrom_recovery_contracts_are_wired() {
+        assert!(EMBEDDED_MIT_LICENSE.contains("MIT License"));
+        assert!(EMBEDDED_FONT_LICENSES.contains("SIL Open Font License"));
+
+        let mut state = AppState::new_demo();
+        assert_eq!(state.firmware_info, Some(FirmwareInfo::demo_v1_82()));
+        assert!(state.firmware_preserve_config);
+        assert!(!state.firmware_flash.is_modal_open());
+
+        let _ = state.reduce(UiAction::SetShowLicenseModal(true));
+        assert!(state.show_license_modal);
+        let _ = state.reduce(UiAction::SetShowLicenseModal(false));
+        assert!(!state.show_license_modal);
+
+        // Connecting in BootRomRecovery mode switches active_tab to System and disables routine is_connected()
+        let _ = state.apply_worker_event(WorkerEvent::Connected {
+            mode: ConnectionMode::BootRomRecovery,
+            detail: Some("0c45:7040".to_owned()),
+            tables: DeviceTables::demo_baseline(),
+            firmware: None,
+        });
+        assert_eq!(state.connection, ConnectionMode::BootRomRecovery);
+        assert_eq!(state.active_tab, NavTab::System);
+        assert!(state.firmware_info.is_none());
+        assert!(!state.is_connected());
+    }
+
+    #[test]
+    fn bootrom_recovery_auto_discovers_latest_fw_backup_and_blocks_routine_apply() {
+        let root = temp_dir("fw-backups-root");
+        let older = root.join("20260101-120000");
+        let newer = root.join("20260102-093000");
+        backup::write_atomic_fw_backup(&DeviceTables::demo_baseline(), &older).unwrap();
+        backup::write_atomic_fw_backup(&DeviceTables::demo_baseline(), &newer).unwrap();
+
+        let mut state = AppState::new_demo().with_fw_backups_root(root.clone());
+        let m1 = KeySlot::new(17).unwrap();
+        state.reduce(UiAction::SetKeyBinding {
+            layer: KeyLayer::Top,
+            slot: m1,
+            binding: KeyBinding::Blank,
+        });
+        assert!(state.cached_diff.has_changes());
+
+        let _ = state.apply_worker_event(WorkerEvent::Connected {
+            mode: ConnectionMode::BootRomRecovery,
+            detail: Some("0c45:7040".to_owned()),
+            tables: DeviceTables::demo_baseline(),
+            firmware: None,
+        });
+
+        assert_eq!(state.active_tab, NavTab::System);
+        assert_eq!(state.firmware_restore_dir.as_deref(), Some(newer.as_path()));
+        assert!(!state.is_connected());
+
+        // Routine 5-table OpenApplyModal, ApplyStagedChanges, and RefreshDevice are blocked in BootRomRecovery
+        let effects = state.reduce(UiAction::OpenApplyModal);
+        assert!(effects.is_empty());
+        assert!(!state.show_apply_modal);
+
+        let effects = state.reduce(UiAction::ApplyStagedChanges {
+            verify_readback: true,
+        });
+        assert!(effects.is_empty());
+        assert!(!state.is_busy());
+
+        let effects = state.reduce(UiAction::RefreshDevice);
+        assert!(effects.is_empty());
+        assert!(!state.is_busy());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn skip_apply_confirm_never_bypasses_firmware_confirming_and_sr11_locks_ui() {
+        let mut state = AppState::new_demo();
+        state.skip_apply_confirm = true;
+        state.stage_screenshot_firmware_modal();
+        state.firmware_flash = FirmwareFlashState::Idle;
+        state.skip_apply_confirm = true;
+
+        // Even with skip_apply_confirm = true, OpenFirmwareModal MUST stop at FirmwareFlashState::Confirming
+        let effects = state.reduce(UiAction::OpenFirmwareModal);
+        assert!(effects.is_empty());
+        assert!(matches!(
+            state.firmware_flash,
+            FirmwareFlashState::Confirming
+        ));
+        assert!(!state.is_firmware_running());
+        assert!(!state.handle_close_request());
+
+        // Confirming starts Running (SR-11 active)
+        let start_effects = state.reduce(UiAction::ConfirmStartFirmwareUpdate);
+        assert_eq!(start_effects.len(), 1);
+        assert!(state.is_firmware_running());
+        assert!(state.is_busy());
+
+        // Window close is intercepted with warning toast (deduplicated on repeat close attempts)
+        assert!(state.handle_close_request());
+        assert_eq!(state.toasts.len(), 1);
+        assert!(state.handle_close_request());
+        assert_eq!(state.toasts.len(), 1);
+
+        // Navigation, layer toggle, modal close, undo/discard, and license modal are locked while Running
+        assert!(state.reduce(UiAction::SelectTab(NavTab::Layout)).is_empty());
+        assert_eq!(state.active_tab, NavTab::System);
+        assert!(state.reduce(UiAction::SelectLayer(KeyLayer::Fn)).is_empty());
+        assert_eq!(state.active_layer, KeyLayer::Top);
+        assert!(state.reduce(UiAction::CloseFirmwareModal).is_empty());
+        assert!(state.is_firmware_running());
+        assert!(state.reduce(UiAction::SetShowLicenseModal(true)).is_empty());
+        assert!(!state.show_license_modal);
+
+        // Dismissing the warning toast remains permitted
+        let _ = state.reduce(UiAction::DismissToast(0));
+        assert!(state.toasts.is_empty());
+
+        // Pre-erase WorkerEvent::Error releases SR-11 back to Confirming so UI never deadlocks
+        let _ = state.apply_worker_event(WorkerEvent::Error {
+            title: "ISP Chip ID Mismatch".to_owned(),
+            detail: "aborted before erase".to_owned(),
+        });
+        assert!(!state.is_firmware_running());
+        assert!(matches!(
+            state.firmware_flash,
+            FirmwareFlashState::Confirming
+        ));
+        assert!(!state.handle_close_request());
+    }
+
+    fn dispatch_and_wait_fw_completed(
+        worker: &HidWorker,
+        state: &mut AppState,
+        effects: Vec<AppEffect>,
+    ) {
+        for eff in effects {
+            if let AppEffect::Worker(cmd) = eff {
+                worker.send(cmd);
+            }
+        }
+        loop {
+            let ev = worker
+                .recv_timeout(Duration::from_secs(3))
+                .expect("firmware worker event");
+            let done = matches!(ev, WorkerEvent::FirmwareCompleted { .. });
+            let _ = state.apply_worker_event(ev);
+            if done {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn firmware_inspect_demo_simulation_and_held_in_bootrom_retry_end_to_end() {
+        let dir = temp_dir("state-fw-e2e");
+        let bin_path = dir.join("c989m_v182.bin");
+        let hold_backup = dir.join("hold-backup");
+        let image = AppState::synthetic_v1_82_firmware_image().unwrap();
+        std::fs::write(&bin_path, image.as_slice()).unwrap();
+
+        let mut state = AppState::new_demo();
+        let m1 = KeySlot::new(17).unwrap();
+        let chord = KeyBinding::parse("ctrl+shift+t").unwrap();
+        state.reduce(UiAction::SetKeyBinding {
+            layer: KeyLayer::Top,
+            slot: m1,
+            binding: chord,
+        });
+
+        let worker = HidWorker::spawn_headless_demo(MemoryDevice::new(state.working.clone()));
+
+        // 1. DialogResult::FirmwareFile triggers offline WorkerCmd::InspectFirmware
+        let inspect_effects =
+            state.apply_worker_event(WorkerEvent::Dialog(DialogResult::FirmwareFile(bin_path)));
+        assert_eq!(inspect_effects.len(), 1);
+        for eff in inspect_effects {
+            if let AppEffect::Worker(cmd) = eff {
+                worker.send(cmd);
+            }
+        }
+        let inspected_ev = worker
+            .recv_timeout(Duration::from_secs(2))
+            .expect("inspected");
+        let _ = state.apply_worker_event(inspected_ev);
+        assert!(state.staged_firmware.as_ref().is_some_and(
+            |pkg| pkg.inspection.valid && pkg.inspection.halfword_checksum16 == 0x7855
+        ));
+
+        // 2. OpenFirmwareModal -> ConfirmStartFirmwareUpdate -> Demo ISP simulation -> Completed
+        let _ = state.reduce(UiAction::OpenFirmwareModal);
+        let flash_effects = state.reduce(UiAction::ConfirmStartFirmwareUpdate);
+        dispatch_and_wait_fw_completed(&worker, &mut state, flash_effects);
+        assert!(matches!(
+            state.firmware_flash,
+            FirmwareFlashState::Completed(_)
+        ));
+        assert_eq!(state.connection, ConnectionMode::Demo);
+        assert_eq!(codec::read_key_binding(state.snapshot.top(), m1), chord);
+
+        // 3. HeldInBootRom -> RetryFirmwareInBootRom -> Completed
+        backup::write_atomic_fw_backup(&state.snapshot, &hold_backup).unwrap();
+        let _ = state.apply_worker_event(WorkerEvent::FirmwareHeldInBootRom {
+            expected_checksum: 0x7855,
+            actual_checksum: Some(0x1234),
+            detail: "checksum mismatch".to_owned(),
+            backup_dir: Some(hold_backup),
+        });
+        assert_eq!(state.connection, ConnectionMode::BootRomRecovery);
+        assert!(state.firmware_info.is_none());
+
+        let retry_effects = state.reduce(UiAction::RetryFirmwareInBootRom);
+        assert_eq!(retry_effects.len(), 1);
+        assert!(state.is_firmware_running());
+        dispatch_and_wait_fw_completed(&worker, &mut state, retry_effects);
+        assert!(matches!(
+            state.firmware_flash,
+            FirmwareFlashState::Completed(_)
+        ));
+        assert_eq!(state.connection, ConnectionMode::Demo);
+        assert_eq!(state.firmware_info, Some(FirmwareInfo::demo_v1_82()));
+        assert_eq!(codec::read_key_binding(state.snapshot.top(), m1), chord);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

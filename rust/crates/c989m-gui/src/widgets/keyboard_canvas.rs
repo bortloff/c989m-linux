@@ -136,7 +136,7 @@ impl ProbeHighlightMap {
 
 /// Resolve the currently selected [`ProbeBatch`] for `state` (if any).
 pub(crate) fn active_probe_batch(state: &AppState) -> Option<ProbeBatch> {
-    let batches = probe::build_probe_batches(state.probe_group, 6, false).ok()?;
+    let batches = probe::build_probe_batches(state.probe_group, 6).ok()?;
     batches
         .get(state.probe_batch_index)
         .or_else(|| batches.first())
@@ -1515,13 +1515,8 @@ mod tests {
         }
         assert_eq!(mapped_count, 6);
 
-        // Non-batch slot (e.g. verified W = slot 39) must not be highlighted.
+        // Non-batch slot (e.g. W = slot 39) must not be highlighted.
         assert!(map.get(39).is_none());
-
-        // Uncertain & Inferred groups are now empty since all 114 / 114 LEDs are verified.
-        state.probe_group = ProbeGroup::Uncertain;
-        assert!(active_probe_batch(&state).is_none());
-        state.probe_group = ProbeGroup::Inferred;
-        assert!(active_probe_batch(&state).is_none());
+        assert_eq!(ProbeGroup::ALL.len(), 12);
     }
 }

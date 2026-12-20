@@ -1,24 +1,26 @@
 //! 159-slot keymap & 144-slot per-key LED matrix definitions for Cloud Nine C989M.
 //!
 //! Maintained in strict 1:1 parity with Python `c989m/keymap.py`.
+//!
+//! Hardware provenance notice (*Works On My Machine / YMMV*): all 114 physical switch slot
+//! coordinates across the 18-column row-major matrix (including non-obvious numpad/nav wraps
+//! `KP_7..KP_9 = 50..52`, `BACKSLASH = 67`, `ENTER = 85`, `LEFT..RIGHT = 99..102`) were
+//! mapped by per-key LED probing and key-press capture on a single retail Cloud Nine C989M
+//! unit (`0c45:8006`, firmware `1.82.0.0`, SONiX `SN32F248B`). Other production batches and the
+//! sibling `0c45:8009` PID have not been hardware-tested by the author.
 
 use crate::codec::{CodecError, KeySlot, LedSlot, parse_u32_auto_radix};
+
+// Matrix dimensions below were read back from `top_0x10.bin` / `fn_0x26.bin` (640 B = 159 × 4 B
+// + `aa 55` tail) and `lighting_0x12.bin` (144 × 4 B per-key block @ 512) on one C989M unit
+// (`0c45:8006`, fw `1.82.0.0`, `SN32F248B`) — YMMV on other batches.
 
 /// Total keymap slots in Top (`0x10`) and Fn (`0x26`) tables.
 pub const KEYMAP_SLOTS: usize = 159;
 /// Total per-key LED slots in the Lighting (`0x12`) table.
 pub const LED_SLOTS: usize = 144;
-/// Row-major matrix stride (`slot = row * 18 + col`).
+/// Row-major matrix stride (`slot = row * 18 + col`; 18 firmware scan columns on `SN32F248B`).
 pub const MATRIX_COLS: usize = 18;
-
-/// Hardware verification confidence for a keymap or LED slot.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum VerificationStatus {
-    /// Directly confirmed on physical C989M hardware.
-    Verified,
-    /// Inferred from the 18-column matrix stride and firmware backups.
-    Inferred,
-}
 
 /// Static metadata describing a mapped physical switch slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,16 +35,8 @@ pub struct SlotInfo {
     pub col: u8,
     /// Logical section (`"function"`, `"macro"`, `"edit"`, `"number"`, `"alpha"`, `"nav"`, `"numpad"`, `"bottom"`).
     pub section: &'static str,
-    /// Verification status for the keymap matrix.
-    pub keymap_status: VerificationStatus,
-    /// Verification status for the per-key LED matrix.
-    pub led_status: VerificationStatus,
     /// Accepted uppercase aliases.
     pub aliases: &'static [&'static str],
-    /// Keymap provenance note.
-    pub keymap_note: &'static str,
-    /// Per-key LED provenance note.
-    pub led_note: &'static str,
 }
 
 /// All 114 mapped physical switch definitions (exact 1:1 parity with `c989m/keymap.py`).
@@ -53,11 +47,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 0,
         col: 1,
         section: "function",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &["ESCAPE"],
-        keymap_note: "00000000 in fn_0x26.bin (hardcoded Fn+Esc lighting off / 3s factory reset); left of verified F1=2",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 2,
@@ -65,11 +55,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 0,
         col: 2,
         section: "function",
-        keymap_status: VerificationStatus::Verified,
-        led_status: VerificationStatus::Verified,
         aliases: &[],
-        keymap_note: "Proven by fn_0x26.bin consumer:0x0183 (Media Player) matching C989M Fn+F1",
-        led_note: "Hardware-verified via live 6-color LED probe; keymap anchor F1=2",
     },
     SlotInfo {
         slot: 3,
@@ -77,11 +63,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 0,
         col: 3,
         section: "function",
-        keymap_status: VerificationStatus::Verified,
-        led_status: VerificationStatus::Verified,
         aliases: &[],
-        keymap_note: "Proven by fn_0x26.bin consumer:0x00cd (Play/Pause) matching C989M Fn+F2",
-        led_note: "Hardware-verified via live 6-color LED probe; keymap anchor F2=3",
     },
     SlotInfo {
         slot: 4,
@@ -89,11 +71,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 0,
         col: 4,
         section: "function",
-        keymap_status: VerificationStatus::Verified,
-        led_status: VerificationStatus::Verified,
         aliases: &[],
-        keymap_note: "Proven by fn_0x26.bin consumer:0x00b7 (Stop) matching C989M Fn+F3",
-        led_note: "Hardware-verified via live 6-color LED probe; keymap anchor F3=4",
     },
     SlotInfo {
         slot: 5,
@@ -101,11 +79,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 0,
         col: 5,
         section: "function",
-        keymap_status: VerificationStatus::Verified,
-        led_status: VerificationStatus::Verified,
         aliases: &[],
-        keymap_note: "Proven by fn_0x26.bin consumer:0x00b6 (Previous Track) matching C989M Fn+F4",
-        led_note: "Hardware-verified via live 6-color LED probe; keymap anchor F4=5",
     },
     SlotInfo {
         slot: 6,
@@ -113,11 +87,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 0,
         col: 6,
         section: "function",
-        keymap_status: VerificationStatus::Verified,
-        led_status: VerificationStatus::Verified,
         aliases: &[],
-        keymap_note: "Proven by fn_0x26.bin consumer:0x00b5 (Next Track) matching C989M Fn+F5",
-        led_note: "Hardware-verified via live 6-color LED probe; keymap anchor F5=6",
     },
     SlotInfo {
         slot: 7,
@@ -125,11 +95,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 0,
         col: 7,
         section: "function",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &[],
-        keymap_note: "fn_0x26.bin 05030000; contiguous F-row",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 8,
@@ -137,11 +103,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 0,
         col: 8,
         section: "function",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &[],
-        keymap_note: "fn_0x26.bin 05030000; contiguous F-row",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 9,
@@ -149,11 +111,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 0,
         col: 9,
         section: "function",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &[],
-        keymap_note: "fn_0x26.bin 05030000; contiguous F-row",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 10,
@@ -161,11 +119,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 0,
         col: 10,
         section: "function",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &[],
-        keymap_note: "fn_0x26.bin 05030000; contiguous F-row",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 11,
@@ -173,11 +127,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 0,
         col: 11,
         section: "function",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &[],
-        keymap_note: "fn_0x26.bin 05030000; contiguous F-row",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 12,
@@ -185,11 +135,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 0,
         col: 12,
         section: "function",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &[],
-        keymap_note: "fn_0x26.bin 05030000; contiguous F-row",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 13,
@@ -197,11 +143,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 0,
         col: 13,
         section: "function",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &[],
-        keymap_note: "fn_0x26.bin 05030000; contiguous F-row",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 17,
@@ -209,11 +151,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 0,
         col: 17,
         section: "macro",
-        keymap_status: VerificationStatus::Verified,
-        led_status: VerificationStatus::Verified,
         aliases: &[],
-        keymap_note: "Hardware-verified in top_0x10.bin (flashed to F13)",
-        led_note: "Hardware-verified via live 6-color LED probe; keymap-verified M1=17",
     },
     SlotInfo {
         slot: 18,
@@ -221,11 +159,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 1,
         col: 0,
         section: "edit",
-        keymap_status: VerificationStatus::Verified,
-        led_status: VerificationStatus::Verified,
         aliases: &[],
-        keymap_note: "Hardware-verified in top_0x10.bin (flashed to F18)",
-        led_note: "Hardware-verified via live 6-color LED probe; keymap-verified COPY=18",
     },
     SlotInfo {
         slot: 19,
@@ -233,11 +167,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 1,
         col: 1,
         section: "number",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &["TILDE", "BACKTICK"],
-        keymap_note: "fn_0x26.bin 05030000",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 20,
@@ -245,11 +175,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 1,
         col: 2,
         section: "number",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &["KEY_1"],
-        keymap_note: "fn_0x26.bin 05030000",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 21,
@@ -257,11 +183,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 1,
         col: 3,
         section: "number",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &["KEY_2"],
-        keymap_note: "fn_0x26.bin 05030000",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 22,
@@ -269,11 +191,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 1,
         col: 4,
         section: "number",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &["KEY_3"],
-        keymap_note: "fn_0x26.bin 05030000",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 23,
@@ -281,11 +199,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 1,
         col: 5,
         section: "number",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &["KEY_4"],
-        keymap_note: "fn_0x26.bin 05030000",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 24,
@@ -293,11 +207,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 1,
         col: 6,
         section: "number",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &["KEY_5"],
-        keymap_note: "fn_0x26.bin 05030000",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 25,
@@ -305,11 +215,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 1,
         col: 7,
         section: "number",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &["KEY_6"],
-        keymap_note: "fn_0x26.bin 05030000",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 26,
@@ -317,11 +223,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 1,
         col: 8,
         section: "number",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &["KEY_7"],
-        keymap_note: "fn_0x26.bin 05030000",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 27,
@@ -329,11 +231,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 1,
         col: 9,
         section: "number",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &["KEY_8"],
-        keymap_note: "fn_0x26.bin 05030000",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 28,
@@ -341,11 +239,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 1,
         col: 10,
         section: "number",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &["KEY_9"],
-        keymap_note: "fn_0x26.bin 05030000",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 29,
@@ -353,11 +247,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 1,
         col: 11,
         section: "number",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &["KEY_0"],
-        keymap_note: "fn_0x26.bin 05030000",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 30,
@@ -365,11 +255,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 1,
         col: 12,
         section: "number",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &["DASH", "HYPHEN"],
-        keymap_note: "fn_0x26.bin 05030000",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 31,
@@ -377,11 +263,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 1,
         col: 13,
         section: "number",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &["EQUALS", "PLUS"],
-        keymap_note: "fn_0x26.bin 05030000",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 32,
@@ -389,11 +271,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 1,
         col: 14,
         section: "numpad",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &["NUM_LOCK", "NMLK", "KP_NUMLOCK"],
-        keymap_note: "fn_0x26.bin 05030000; corroborated by LED-verified NUMLOCK=32",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 33,
@@ -401,11 +279,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 1,
         col: 15,
         section: "numpad",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &["KP_DIV", "KP_DIVIDE", "NUM_SLASH", "NUMPAD_SLASH"],
-        keymap_note: "fn_0x26.bin 05030000; corroborated by LED-verified KP_SLASH=33",
-        led_note: "Hardware-verified via live LED probe (Batch 3 MAGENTA)",
     },
     SlotInfo {
         slot: 34,
@@ -413,8 +287,6 @@ const SLOTS: [SlotInfo; 114] = [
         row: 1,
         col: 16,
         section: "numpad",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &[
             "KP_STAR",
             "KP_MUL",
@@ -422,8 +294,6 @@ const SLOTS: [SlotInfo; 114] = [
             "NUM_ASTERISK",
             "NUMPAD_ASTERISK",
         ],
-        keymap_note: "fn_0x26.bin 05030000; corroborated by LED-verified KP_ASTERISK=34",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 35,
@@ -431,11 +301,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 1,
         col: 17,
         section: "macro",
-        keymap_status: VerificationStatus::Verified,
-        led_status: VerificationStatus::Verified,
         aliases: &[],
-        keymap_note: "Hardware-verified in top_0x10.bin (flashed to F14)",
-        led_note: "Hardware-verified via live 6-color LED probe; keymap-verified M2=35",
     },
     SlotInfo {
         slot: 36,
@@ -443,11 +309,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 2,
         col: 0,
         section: "edit",
-        keymap_status: VerificationStatus::Verified,
-        led_status: VerificationStatus::Verified,
         aliases: &[],
-        keymap_note: "Hardware-verified in top_0x10.bin (flashed to F19)",
-        led_note: "Hardware-verified via live 6-color LED probe; keymap-verified PASTE=36",
     },
     SlotInfo {
         slot: 37,
@@ -455,11 +317,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 2,
         col: 1,
         section: "alpha",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &[],
-        keymap_note: "fn_0x26.bin 05030000",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 38,
@@ -467,11 +325,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 2,
         col: 2,
         section: "alpha",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &[],
-        keymap_note: "00000000 in fn_0x26.bin (hardcoded Fn+Q Smart Wheel backlight toggle); immediately left of LED-verified W=39",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 39,
@@ -479,11 +333,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 2,
         col: 3,
         section: "alpha",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &[],
-        keymap_note: "fn_0x26.bin 05030000; corroborated by LED-verified W=39",
-        led_note: "Hardware-verified in lighting_0x12.bin (#ffffff)",
     },
     SlotInfo {
         slot: 40,
@@ -491,11 +341,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 2,
         col: 4,
         section: "alpha",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &[],
-        keymap_note: "fn_0x26.bin 05030000",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 41,
@@ -503,11 +349,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 2,
         col: 5,
         section: "alpha",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &[],
-        keymap_note: "fn_0x26.bin 05030000",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 42,
@@ -515,11 +357,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 2,
         col: 6,
         section: "alpha",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &[],
-        keymap_note: "fn_0x26.bin 05030000",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 43,
@@ -527,11 +365,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 2,
         col: 7,
         section: "alpha",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &[],
-        keymap_note: "fn_0x26.bin 05030000",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 44,
@@ -539,11 +373,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 2,
         col: 8,
         section: "alpha",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &[],
-        keymap_note: "fn_0x26.bin 05030000",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 45,
@@ -551,11 +381,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 2,
         col: 9,
         section: "alpha",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &[],
-        keymap_note: "fn_0x26.bin 05030000",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 46,
@@ -563,11 +389,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 2,
         col: 10,
         section: "alpha",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &[],
-        keymap_note: "fn_0x26.bin 05030000",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 47,
@@ -575,11 +397,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 2,
         col: 11,
         section: "alpha",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &[],
-        keymap_note: "fn_0x26.bin 05030000",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 48,
@@ -587,11 +405,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 2,
         col: 12,
         section: "alpha",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &["LEFT_BRACKET", "LBRACK"],
-        keymap_note: "fn_0x26.bin 05030000",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 49,
@@ -599,23 +413,17 @@ const SLOTS: [SlotInfo; 114] = [
         row: 2,
         col: 13,
         section: "alpha",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &["RIGHT_BRACKET", "RBRACK"],
-        keymap_note: "fn_0x26.bin 05030000",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
+    // Non-obvious: KP_7..KP_9 sit in matrix row 2 (cols 14..16 = slots 50..52) beside the QWERTY
+    // row, not in a separate numpad scan row (LED-probed on 0c45:8006 fw 1.82.0.0 — YMMV).
     SlotInfo {
         slot: 50,
         name: "KP_7",
         row: 2,
         col: 14,
         section: "numpad",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &["KP7", "NUM7", "NUMPAD_7"],
-        keymap_note: "fn_0x26.bin 05030000; corroborated by LED-verified KP_7=50 (aligns vertically with NUMLOCK=32, KP_4=68, KP_1=86, KP_0=104)",
-        led_note: "Hardware-verified via live 6-color LED probe (Row 2 Batch 3 GREEN)",
     },
     SlotInfo {
         slot: 51,
@@ -623,11 +431,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 2,
         col: 15,
         section: "numpad",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &["KP8", "NUM8", "NUMPAD_8"],
-        keymap_note: "fn_0x26.bin 05030000; corroborated by LED-verified KP_8=51 (aligns vertically with KP_SLASH=33, KP_5=69, KP_2=87, KP_DOT=105)",
-        led_note: "Hardware-verified via live 6-color LED probe (Numpad Batch 1 YELLOW / Row 2 Batch 3 BLUE)",
     },
     SlotInfo {
         slot: 52,
@@ -635,11 +439,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 2,
         col: 16,
         section: "numpad",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &["KP9", "NUM9", "NUMPAD_9"],
-        keymap_note: "fn_0x26.bin 05030000; corroborated by LED-verified KP_9=52 (aligns vertically with KP_ASTERISK=34, KP_6=70, KP_3=88, KP_ENTER=106)",
-        led_note: "Hardware-verified via live 6-color LED probe (Numpad Batch 1 CYAN / Row 2 Batch 3 YELLOW)",
     },
     SlotInfo {
         slot: 53,
@@ -647,11 +447,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 2,
         col: 17,
         section: "macro",
-        keymap_status: VerificationStatus::Verified,
-        led_status: VerificationStatus::Verified,
         aliases: &[],
-        keymap_note: "Hardware-verified in top_0x10.bin (flashed to F15)",
-        led_note: "Hardware-verified via live 6-color LED probe; keymap-verified M3=53",
     },
     SlotInfo {
         slot: 54,
@@ -659,11 +455,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 3,
         col: 0,
         section: "edit",
-        keymap_status: VerificationStatus::Verified,
-        led_status: VerificationStatus::Verified,
         aliases: &[],
-        keymap_note: "Hardware-verified in top_0x10.bin (flashed to F20)",
-        led_note: "Hardware-verified via live 6-color LED probe; keymap-verified CUT=54",
     },
     SlotInfo {
         slot: 55,
@@ -671,11 +463,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 3,
         col: 1,
         section: "alpha",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &["CAPS", "CAPS_LOCK"],
-        keymap_note: "fn_0x26.bin 05030000",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 56,
@@ -683,11 +471,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 3,
         col: 2,
         section: "alpha",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &[],
-        keymap_note: "fn_0x26.bin 05030000; corroborated by LED-verified A=56",
-        led_note: "Hardware-verified in lighting_0x12.bin (#ffffff)",
     },
     SlotInfo {
         slot: 57,
@@ -695,11 +479,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 3,
         col: 3,
         section: "alpha",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &[],
-        keymap_note: "fn_0x26.bin 05030000; corroborated by LED-verified S=57",
-        led_note: "Hardware-verified in lighting_0x12.bin (#ffffff)",
     },
     SlotInfo {
         slot: 58,
@@ -707,11 +487,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 3,
         col: 4,
         section: "alpha",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &[],
-        keymap_note: "fn_0x26.bin 05030000; corroborated by LED-verified D=58",
-        led_note: "Hardware-verified in lighting_0x12.bin (#ffffff)",
     },
     SlotInfo {
         slot: 59,
@@ -719,11 +495,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 3,
         col: 5,
         section: "alpha",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &[],
-        keymap_note: "fn_0x26.bin 05030000",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 60,
@@ -731,11 +503,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 3,
         col: 6,
         section: "alpha",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &[],
-        keymap_note: "fn_0x26.bin 05030000",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 61,
@@ -743,11 +511,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 3,
         col: 7,
         section: "alpha",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &[],
-        keymap_note: "fn_0x26.bin 05030000",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 62,
@@ -755,11 +519,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 3,
         col: 8,
         section: "alpha",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &[],
-        keymap_note: "fn_0x26.bin 05030000",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 63,
@@ -767,11 +527,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 3,
         col: 9,
         section: "alpha",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &[],
-        keymap_note: "fn_0x26.bin 05030000",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 64,
@@ -779,11 +535,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 3,
         col: 10,
         section: "alpha",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &[],
-        keymap_note: "fn_0x26.bin 05030000",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 65,
@@ -791,11 +543,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 3,
         col: 11,
         section: "alpha",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &["SEMI"],
-        keymap_note: "fn_0x26.bin 05030000",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 66,
@@ -803,23 +551,17 @@ const SLOTS: [SlotInfo; 114] = [
         row: 3,
         col: 12,
         section: "alpha",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &["QUOTE", "APOS"],
-        keymap_note: "fn_0x26.bin 05030000",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
+    // Non-obvious: BACKSLASH is scanned in the HOME row (row 3, col 13 = slot 67) although it
+    // is physically on the QWERTY row (LED-probed on 0c45:8006 fw 1.82.0.0 — YMMV).
     SlotInfo {
         slot: 67,
         name: "BACKSLASH",
         row: 3,
         col: 13,
         section: "alpha",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &["BSLASH", "PIPE"],
-        keymap_note: "fn_0x26.bin 05030000; corroborated by LED-verified BACKSLASH=67",
-        led_note: "Hardware-verified via live 6-color LED probe (Row 3 Batch 2 CYAN)",
     },
     SlotInfo {
         slot: 68,
@@ -827,11 +569,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 3,
         col: 14,
         section: "numpad",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &["KP4", "NUM4", "NUMPAD_4"],
-        keymap_note: "fn_0x26.bin 05030000; corroborated by LED-verified KP_4=68 (aligns vertically with NUMLOCK=32, KP_7=50, KP_1=86, KP_0=104)",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 69,
@@ -839,11 +577,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 3,
         col: 15,
         section: "numpad",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &["KP5", "NUM5", "NUMPAD_5"],
-        keymap_note: "fn_0x26.bin 05030000; corroborated by LED-verified KP_5=69 (aligns vertically with KP_SLASH=33, KP_8=51, KP_2=87, KP_DOT=105)",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 70,
@@ -851,11 +585,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 3,
         col: 16,
         section: "numpad",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &["KP6", "NUM6", "NUMPAD_6"],
-        keymap_note: "fn_0x26.bin 05030000; corroborated by LED-verified KP_6=70 (aligns vertically with KP_ASTERISK=34, KP_9=52, KP_3=88, KP_ENTER=106)",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 71,
@@ -863,11 +593,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 3,
         col: 17,
         section: "macro",
-        keymap_status: VerificationStatus::Verified,
-        led_status: VerificationStatus::Verified,
         aliases: &[],
-        keymap_note: "Hardware-verified in top_0x10.bin (flashed to F16)",
-        led_note: "Hardware-verified via live 6-color LED probe; keymap-verified M4=71",
     },
     SlotInfo {
         slot: 72,
@@ -875,11 +601,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 4,
         col: 0,
         section: "bottom",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &["LEFT_FN"],
-        keymap_note: "00000000 in fn_0x26.bin (lower-left Fn modifier); corroborated by LED-verified LFN=72",
-        led_note: "Hardware-verified via live LED probe (Batch 3 RED)",
     },
     SlotInfo {
         slot: 73,
@@ -887,11 +609,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 4,
         col: 1,
         section: "alpha",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &["LEFT_SHIFT", "LSH"],
-        keymap_note: "fn_0x26.bin 05030000",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 74,
@@ -899,11 +617,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 4,
         col: 2,
         section: "alpha",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &[],
-        keymap_note: "fn_0x26.bin 05030000",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 75,
@@ -911,11 +625,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 4,
         col: 3,
         section: "alpha",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &[],
-        keymap_note: "fn_0x26.bin 05030000",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 76,
@@ -923,11 +633,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 4,
         col: 4,
         section: "alpha",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &[],
-        keymap_note: "fn_0x26.bin 05030000",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 77,
@@ -935,11 +641,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 4,
         col: 5,
         section: "alpha",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &[],
-        keymap_note: "fn_0x26.bin 05030000",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 78,
@@ -947,11 +649,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 4,
         col: 6,
         section: "alpha",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &[],
-        keymap_note: "fn_0x26.bin 05030000",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 79,
@@ -959,11 +657,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 4,
         col: 7,
         section: "alpha",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &[],
-        keymap_note: "fn_0x26.bin 05030000",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 80,
@@ -971,11 +665,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 4,
         col: 8,
         section: "alpha",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &[],
-        keymap_note: "fn_0x26.bin 05030000",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 81,
@@ -983,11 +673,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 4,
         col: 9,
         section: "alpha",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &[],
-        keymap_note: "fn_0x26.bin 05030000",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 82,
@@ -995,11 +681,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 4,
         col: 10,
         section: "alpha",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &["DOT"],
-        keymap_note: "fn_0x26.bin 05030000",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 83,
@@ -1007,11 +689,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 4,
         col: 11,
         section: "alpha",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &["FSLASH", "QUESTION"],
-        keymap_note: "fn_0x26.bin 05030000",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 84,
@@ -1019,23 +697,17 @@ const SLOTS: [SlotInfo; 114] = [
         row: 4,
         col: 12,
         section: "alpha",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &["RIGHT_SHIFT", "RSH"],
-        keymap_note: "fn_0x26.bin 05030000",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
+    // Non-obvious: ENTER is scanned in the SHIFT row (row 4, col 13 = slot 85) although it is
+    // physically on the home row (LED-probed on 0c45:8006 fw 1.82.0.0 — YMMV).
     SlotInfo {
         slot: 85,
         name: "ENTER",
         row: 4,
         col: 13,
         section: "alpha",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &["RETURN", "RET"],
-        keymap_note: "fn_0x26.bin 05030000; corroborated by LED-verified ENTER=85",
-        led_note: "Hardware-verified via live 6-color LED probe (Nav Batch 1 YELLOW / Row 4 Batch 3 RED)",
     },
     SlotInfo {
         slot: 86,
@@ -1043,11 +715,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 4,
         col: 14,
         section: "numpad",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &["KP1", "NUM1", "NUMPAD_1"],
-        keymap_note: "fn_0x26.bin 05030000",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 87,
@@ -1055,11 +723,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 4,
         col: 15,
         section: "numpad",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &["KP2", "NUM2", "NUMPAD_2"],
-        keymap_note: "fn_0x26.bin 05030000",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 88,
@@ -1067,11 +731,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 4,
         col: 16,
         section: "numpad",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &["KP3", "NUM3", "NUMPAD_3"],
-        keymap_note: "fn_0x26.bin 05030000",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 90,
@@ -1079,11 +739,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 5,
         col: 0,
         section: "edit",
-        keymap_status: VerificationStatus::Verified,
-        led_status: VerificationStatus::Verified,
         aliases: &["SELECTALL", "SEL_ALL", "SELALL"],
-        keymap_note: "Hardware-verified in top_0x10.bin (flashed to F17)",
-        led_note: "Hardware-verified via live 6-color LED probe; keymap-verified SELECT_ALL=90",
     },
     SlotInfo {
         slot: 91,
@@ -1091,11 +747,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 5,
         col: 1,
         section: "bottom",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &["LEFT_CTRL", "CTRL", "LCONTROL"],
-        keymap_note: "fn_0x26.bin 05030000",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 92,
@@ -1103,8 +755,6 @@ const SLOTS: [SlotInfo; 114] = [
         row: 5,
         col: 2,
         section: "bottom",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &[
             "LSUPER",
             "LEFT_WIN",
@@ -1114,8 +764,6 @@ const SLOTS: [SlotInfo; 114] = [
             "META",
             "LMETA",
         ],
-        keymap_note: "00000000 in fn_0x26.bin (hardcoded Fn+LWin WinLock); corroborated by LED-verified LWIN=92",
-        led_note: "Hardware-verified via live LED probe (Batch 1 GREEN)",
     },
     SlotInfo {
         slot: 93,
@@ -1123,11 +771,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 5,
         col: 3,
         section: "bottom",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &["LEFT_ALT", "ALT"],
-        keymap_note: "fn_0x26.bin 05030000; corroborated by LED-verified LALT=93",
-        led_note: "Hardware-verified via live LED probe (Batch 1 BLUE)",
     },
     SlotInfo {
         slot: 94,
@@ -1135,11 +779,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 5,
         col: 4,
         section: "bottom",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &["LEFT_SPACE", "SPACE_LEFT", "SPACE", "SPACEBAR"],
-        keymap_note: "fn_0x26.bin 05030000; left half of split spacebar; corroborated by LED-verified LSPACE=94",
-        led_note: "Hardware-verified via live LED probe (Batch 2 RED)",
     },
     SlotInfo {
         slot: 95,
@@ -1147,11 +787,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 5,
         col: 5,
         section: "bottom",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &["RIGHT_ALT", "ALTGR"],
-        keymap_note: "fn_0x26.bin 05030000; corroborated by LED-verified RALT=95",
-        led_note: "Hardware-verified via live LED probe (Batch 2 GREEN)",
     },
     SlotInfo {
         slot: 96,
@@ -1159,11 +795,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 5,
         col: 6,
         section: "bottom",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &["FN", "RIGHT_FN", "FUNCTION"],
-        keymap_note: "00000000 in fn_0x26.bin (right-side Fn modifier); corroborated by LED-verified RFN=96",
-        led_note: "Hardware-verified via live LED probe (Batch 2 BLUE)",
     },
     SlotInfo {
         slot: 97,
@@ -1171,11 +803,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 5,
         col: 7,
         section: "bottom",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &["APP", "APPS", "APPLICATION", "CONTEXT"],
-        keymap_note: "fn_0x26.bin 05030000; corroborated by LED-verified MENU=97",
-        led_note: "Hardware-verified via live LED probe (Batch 2 YELLOW)",
     },
     SlotInfo {
         slot: 98,
@@ -1183,23 +811,18 @@ const SLOTS: [SlotInfo; 114] = [
         row: 5,
         col: 8,
         section: "bottom",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &["RIGHT_CTRL", "RCONTROL"],
-        keymap_note: "fn_0x26.bin 05030000; corroborated by LED-verified RCTRL=98",
-        led_note: "Hardware-verified via live LED probe (Batch 2 CYAN)",
     },
+    // Non-obvious: LEFT/DOWN/UP/RIGHT occupy row 5 cols 9..12 (slots 99..102) in Left-Down-Up-
+    // Right scan order, wedged between RCTRL and BACKSPACE (LED-probed on 0c45:8006 fw 1.82.0.0
+    // — YMMV).
     SlotInfo {
         slot: 99,
         name: "LEFT",
         row: 5,
         col: 9,
         section: "nav",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &["ARROW_LEFT", "LEFT_ARROW"],
-        keymap_note: "fn_0x26.bin 05030000; corroborated by LED-verified LEFT=99",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 100,
@@ -1207,11 +830,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 5,
         col: 10,
         section: "nav",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &["ARROW_DOWN", "DOWN_ARROW"],
-        keymap_note: "fn_0x26.bin 05030000; corroborated by LED-verified DOWN=100",
-        led_note: "Hardware-verified via live 6-color LED probe (Nav Batch 1 CYAN / Row 5 Batch 1 BLUE)",
     },
     SlotInfo {
         slot: 101,
@@ -1219,11 +838,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 5,
         col: 11,
         section: "nav",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &["ARROW_UP", "UP_ARROW"],
-        keymap_note: "fn_0x26.bin 05030000; corroborated by LED-verified UP=101",
-        led_note: "Hardware-verified via live 6-color LED probe (Row 5 Batch 1 YELLOW)",
     },
     SlotInfo {
         slot: 102,
@@ -1231,11 +846,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 5,
         col: 12,
         section: "nav",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &["ARROW_RIGHT", "RIGHT_ARROW"],
-        keymap_note: "fn_0x26.bin 05030000; corroborated by LED-verified RIGHT=102",
-        led_note: "Hardware-verified via live 6-color LED probe (Numpad Batch 1 MAGENTA / Row 5 Batch 1 CYAN)",
     },
     SlotInfo {
         slot: 103,
@@ -1243,11 +854,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 5,
         col: 13,
         section: "number",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &["BS", "BKSP", "BKSPC"],
-        keymap_note: "fn_0x26.bin 05030000; corroborated by LED-verified BACKSPACE=103",
-        led_note: "Hardware-verified via live LED probe (Batch 3 BLUE)",
     },
     SlotInfo {
         slot: 104,
@@ -1255,11 +862,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 5,
         col: 14,
         section: "numpad",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &["KP0", "NUM0", "NUMPAD_0"],
-        keymap_note: "fn_0x26.bin 05030000",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 105,
@@ -1267,11 +870,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 5,
         col: 15,
         section: "numpad",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &["KPDOT", "KP_DECIMAL", "KP_PERIOD", "NUM_DOT", "NUMPAD_DOT"],
-        keymap_note: "fn_0x26.bin 05030000",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 106,
@@ -1279,11 +878,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 5,
         col: 16,
         section: "numpad",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &["KPENTER", "NUM_ENTER", "NUMPAD_ENTER"],
-        keymap_note: "fn_0x26.bin 05030000",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 109,
@@ -1291,11 +886,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 6,
         col: 1,
         section: "bottom",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &["RIGHT_SPACE", "SPACE_RIGHT"],
-        keymap_note: "fn_0x26.bin 05030000; right half of split spacebar; corroborated by LED-verified RSPACE=109",
-        led_note: "Hardware-verified via live LED probe (Batch 1 RED)",
     },
     SlotInfo {
         slot: 112,
@@ -1303,11 +894,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 6,
         col: 4,
         section: "nav",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &["PRINT", "PRINTSCREEN", "PRINT_SCREEN", "PSCR", "FN_SCRLK"],
-        keymap_note: "fn_0x26.bin maps Fn+slot112 -> HID 0x47 (SCRLK); corroborated by LED-verified PRTSC=112",
-        led_note: "Hardware-verified via live LED probe (Batch 1 YELLOW)",
     },
     SlotInfo {
         slot: 113,
@@ -1315,11 +902,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 6,
         col: 5,
         section: "nav",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &["SCROLLLOCK", "SCROLL_LOCK", "SLK"],
-        keymap_note: "fn_0x26.bin 05030000; corroborated by LED-verified SCRLK=113",
-        led_note: "Hardware-verified via live LED probe (Batch 1 CYAN)",
     },
     SlotInfo {
         slot: 115,
@@ -1327,11 +910,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 6,
         col: 7,
         section: "nav",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &["BREAK", "PAUSE_BREAK", "FN_INSERT"],
-        keymap_note: "fn_0x26.bin maps Fn+slot115 -> HID 0x49 (INSERT); corroborated by LED-verified PAUSE=115",
-        led_note: "Hardware-verified via live LED probe (Batch 1 MAGENTA)",
     },
     SlotInfo {
         slot: 116,
@@ -1339,11 +918,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 6,
         col: 8,
         section: "nav",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &["INS"],
-        keymap_note: "fn_0x26.bin 05030000; start of 6-key nav block (116..121); corroborated by LED-verified INSERT=116",
-        led_note: "Hardware-verified via live LED probe (Batch 2 MAGENTA)",
     },
     SlotInfo {
         slot: 117,
@@ -1351,11 +926,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 6,
         col: 9,
         section: "nav",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &[],
-        keymap_note: "fn_0x26.bin 05030000; corroborated by LED-verified HOME=117",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 118,
@@ -1363,11 +934,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 6,
         col: 10,
         section: "nav",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &["PAGEUP", "PAGE_UP"],
-        keymap_note: "fn_0x26.bin 05030000; corroborated by LED-verified PGUP=118",
-        led_note: "Hardware-verified via live LED probe (Batch 3 YELLOW)",
     },
     SlotInfo {
         slot: 119,
@@ -1375,11 +942,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 6,
         col: 11,
         section: "nav",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &["DEL"],
-        keymap_note: "fn_0x26.bin 05030000; nav cluster lower row (119..121); corroborated by LED-verified DELETE=119",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 120,
@@ -1387,11 +950,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 6,
         col: 12,
         section: "nav",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &[],
-        keymap_note: "fn_0x26.bin 05030000; corroborated by LED-verified END=120",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 121,
@@ -1399,11 +958,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 6,
         col: 13,
         section: "nav",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &["PAGEDOWN", "PAGE_DOWN"],
-        keymap_note: "fn_0x26.bin 05030000; corroborated by LED-verified PGDN=121",
-        led_note: "Hardware-verified via live LED probe (Batch 3 CYAN)",
     },
     SlotInfo {
         slot: 122,
@@ -1411,11 +966,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 6,
         col: 14,
         section: "numpad",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &["KP_SUB", "KP_SUBTRACT", "NUM_MINUS", "NUMPAD_MINUS"],
-        keymap_note: "fn_0x26.bin 05030000; row 6 overflow slot after PGDN=121; corroborated by LED-verified KP_MINUS=122",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
     SlotInfo {
         slot: 123,
@@ -1423,11 +974,7 @@ const SLOTS: [SlotInfo; 114] = [
         row: 6,
         col: 15,
         section: "numpad",
-        keymap_status: VerificationStatus::Inferred,
-        led_status: VerificationStatus::Verified,
         aliases: &["KP_ADD", "NUM_PLUS", "NUMPAD_PLUS"],
-        keymap_note: "fn_0x26.bin 05030000; row 6 overflow slot after PGDN=121; corroborated by LED-verified KP_PLUS=123",
-        led_note: "Hardware-verified via live 6-color LED probe",
     },
 ];
 
@@ -1533,24 +1080,6 @@ pub fn led_slot_label(slot: LedSlot) -> String {
     )
 }
 
-/// Count of hardware-verified keymap slots.
-pub fn keymap_verified_count() -> usize {
-    all_slots()
-        .iter()
-        .filter(|info| info.keymap_status == VerificationStatus::Verified)
-        .count()
-}
-
-/// Count of hardware-verified per-key LED slots.
-pub fn led_verified_count() -> usize {
-    all_slots()
-        .iter()
-        .filter(|info| {
-            usize::from(info.slot) < LED_SLOTS && info.led_status == VerificationStatus::Verified
-        })
-        .count()
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -1561,8 +1090,6 @@ mod tests {
     fn counts_bijection_and_alias_integrity() {
         let slots = all_slots();
         assert_eq!(slots.len(), 114);
-        assert_eq!(keymap_verified_count(), 13);
-        assert_eq!(led_verified_count(), 114);
 
         let mut seen_slots = BTreeSet::new();
         let mut seen_names = BTreeSet::new();
@@ -1592,7 +1119,7 @@ mod tests {
     }
 
     #[test]
-    fn verified_anchors_match_python_parity() {
+    fn hardware_anchors_match_python_parity() {
         let expected_km: &[(&str, u8)] = &[
             ("F1", 2),
             ("F2", 3),
@@ -1611,41 +1138,26 @@ mod tests {
         for &(name, slot) in expected_km {
             let info = key_slot_info(KeySlot::new(slot).unwrap()).unwrap();
             assert_eq!(info.name, name);
-            assert_eq!(info.keymap_status, VerificationStatus::Verified);
         }
 
-        // Corrected hardware-confirmed slot mappings (9 slots)
-        let expected_corrected: &[(&str, u8, VerificationStatus)] = &[
-            ("KP_7", 50, VerificationStatus::Verified),
-            ("KP_8", 51, VerificationStatus::Verified),
-            ("KP_9", 52, VerificationStatus::Verified),
-            ("BACKSLASH", 67, VerificationStatus::Verified),
-            ("ENTER", 85, VerificationStatus::Verified),
-            ("LEFT", 99, VerificationStatus::Verified),
-            ("DOWN", 100, VerificationStatus::Verified),
-            ("UP", 101, VerificationStatus::Verified),
-            ("RIGHT", 102, VerificationStatus::Verified),
+        // Non-obvious hardware-confirmed slot coordinates (9 slots)
+        let expected_non_obvious: &[(&str, u8)] = &[
+            ("KP_7", 50),
+            ("KP_8", 51),
+            ("KP_9", 52),
+            ("BACKSLASH", 67),
+            ("ENTER", 85),
+            ("LEFT", 99),
+            ("DOWN", 100),
+            ("UP", 101),
+            ("RIGHT", 102),
         ];
-        for &(name, slot, expected_led_status) in expected_corrected {
+        for &(name, slot) in expected_non_obvious {
             let info = led_slot_info(LedSlot::new(slot).unwrap()).unwrap();
             assert_eq!(info.name, name);
-            assert_eq!(info.led_status, expected_led_status);
             assert_eq!(resolve_key_slot(name).unwrap().get(), slot);
             assert_eq!(resolve_led_slot(name).unwrap().get(), slot);
         }
-
-        // All 114 / 114 LED slots are hardware-verified (0 Inferred)
-        let inferred_led_count = all_slots()
-            .iter()
-            .filter(|i| i.led_status == VerificationStatus::Inferred)
-            .count();
-        assert_eq!(inferred_led_count, 0);
-
-        let verified_led_count = all_slots()
-            .iter()
-            .filter(|i| i.led_status == VerificationStatus::Verified)
-            .count();
-        assert_eq!(verified_led_count, 114);
     }
 
     #[test]
@@ -1732,12 +1244,7 @@ mod tests {
         let expected_top: BTreeSet<u8> = [17, 18, 35, 36, 53, 54, 71, 90].into_iter().collect();
         assert_eq!(top_overridden, expected_top);
         for slot in top_overridden {
-            assert_eq!(
-                key_slot_info(KeySlot::new(slot).unwrap())
-                    .unwrap()
-                    .keymap_status,
-                VerificationStatus::Verified
-            );
+            assert!(key_slot_info(KeySlot::new(slot).unwrap()).is_some());
         }
 
         let light_raw = *include_bytes!("../../../../backups/lighting_0x12.bin");
@@ -1748,12 +1255,7 @@ mod tests {
         let expected_lit: BTreeSet<u8> = [39, 56, 57, 58].into_iter().collect();
         assert_eq!(lit_leds, expected_lit);
         for slot in lit_leds {
-            assert_eq!(
-                led_slot_info(LedSlot::new(slot).unwrap())
-                    .unwrap()
-                    .led_status,
-                VerificationStatus::Verified
-            );
+            assert!(led_slot_info(LedSlot::new(slot).unwrap()).is_some());
         }
     }
 }

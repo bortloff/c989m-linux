@@ -9,7 +9,7 @@
 pkgname=c989m-linux
 pkgver=0.2.0
 pkgrel=1
-pkgdesc="Linux control CLI, protocol library, and declarative profile manager for the Cloud Nine C989M (ErgoFS) keyboard"
+pkgdesc="Linux control CLI, protocol library, firmware updater, and profile manager for the Cloud Nine C989M (ErgoFS) keyboard"
 arch=('any')
 url="https://github.com/sharivegas/c989m-linux"
 license=('MIT' 'GPL-2.0-only')
@@ -49,6 +49,8 @@ prepare() {
         --exclude='rust/target' \
         --exclude='bpf/vmlinux.h' \
         --exclude='bpf/*.o' \
+        --exclude='*.exe' \
+        --exclude='*.hex' \
         --exclude='packaging/src' \
         --exclude='packaging/pkg' \
         --exclude='packaging/*.pkg.tar.*' \
