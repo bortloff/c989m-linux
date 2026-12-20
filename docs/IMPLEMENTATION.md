@@ -104,7 +104,7 @@ c989m-linux/
 - `directories = "6"` — XDG config/cache/state directory resolution.
 - **Audited Pure-Rust Firmware Ingestion & Hashing Crates (Option B — zero hand-rolled SHA-256, PE32, PKZIP, or Intel HEX parsers):**
   - `object = { version = "0.36", default-features = false, features = ["read_core", "pe"] }` — official `rust-lang` / `gimli-rs` binary reader restricted strictly to PE32/PE32+ headers and `.rsrc` resource directory traversal (`ResourceDirectory`), excluding ELF/Mach-O/COFF-write/DWARF bloat.
-  - `zip = { version = "2", default-features = false, features = ["deflate"] }` — standard pure-Rust ZIP archive reader (`ZipArchive<Cursor<&[u8]>>`) backed by `flate2` / `miniz_oxide` + `crc32fast`, with zero `bzip2-sys`, `zstd-sys`, `openssl`, or C dependencies.
+  - `zip = { version = "9.10", default-features = false, features = ["deflate-flate2"] }` + `flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }` — patched pure-Rust ZIP archive reader (`ZipArchive<Cursor<&[u8]>>`, enforcing dual-header name consistency against `CVE-2026-115905`) backed strictly by safe pure-Rust `miniz_oxide` + `crc32fast`, with zero `zlib-rs`, `bzip2-sys`, `zstd-sys`, `openssl`, or C dependencies.
   - `ihex = { version = "3.0", default-features = false }` — pure-Rust Intel HEX (`I32HEX`) record parser applied over a `0x00`-prefilled `[0u8; 65_536]` buffer.
   - `sha2 = { version = "0.10", default-features = false }` — official `RustCrypto` NCC-Group-audited SHA-256 implementation (used by `cargo` itself), with zero OpenSSL or C dependencies.
 - **One-Time Wave F0 Lockfile Update → 100% Offline `--locked` Execution Waves:**

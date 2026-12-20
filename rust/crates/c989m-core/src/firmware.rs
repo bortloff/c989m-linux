@@ -1370,7 +1370,10 @@ fn read_zip_member(
     let mut entry = archive
         .by_index(index)
         .map_err(|err| FirmwareError::ZipExtract(err.to_string()))?;
-    let name = entry.name().to_owned();
+    let name = entry
+        .name()
+        .map_err(|err| FirmwareError::ZipExtract(err.to_string()))?
+        .into_owned();
     if entry.encrypted() {
         return Err(FirmwareError::ZipExtract(format!(
             "encrypted ZIP entry '{name}' is not supported"
@@ -1505,7 +1508,11 @@ fn decode_pe_container(raw: &[u8]) -> Result<DecodedFirmware, FirmwareError> {
     let zip_bytes = extract_pe_firmware_zip(raw)?;
     let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes))
         .map_err(|err| FirmwareError::ZipExtract(err.to_string()))?;
-    let names: Vec<String> = archive.file_names().map(str::to_owned).collect();
+    let names: Vec<String> = archive
+        .file_names()
+        .map(|res| res.map(std::borrow::Cow::into_owned))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| FirmwareError::ZipExtract(err.to_string()))?;
     let mut warnings = Vec::new();
 
     let ini_norm = normalize_member(UISETTINGS_MEMBER);
