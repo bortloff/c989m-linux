@@ -24,6 +24,7 @@ enum CliOutcome {
     Launch(AppLaunchConfig),
     Help,
     Licenses,
+    Version,
     Error(String),
 }
 
@@ -64,6 +65,9 @@ where
             }
             "--licenses" | "-L" => {
                 return CliOutcome::Licenses;
+            }
+            "--version" | "-V" => {
+                return CliOutcome::Version;
             }
             "--help" | "-h" => {
                 return CliOutcome::Help;
@@ -112,6 +116,7 @@ fn usage_text() -> &'static str {
        --demo                    Skip live USB probe and start in offline Demo Mode\n  \
        --screenshot-dir <dir>    Capture all 9 demo UI states to PNGs and exit\n  \
        -L, --licenses            Print embedded MIT and bundled font licenses and exit\n  \
+       -V, --version             Print application version and exit\n  \
        -h, --help                Show this help message"
 }
 
@@ -146,6 +151,10 @@ fn main() -> ExitCode {
         }
         CliOutcome::Licenses => {
             print_licenses();
+            return ExitCode::SUCCESS;
+        }
+        CliOutcome::Version => {
+            println!("c989m-gui {}", env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;
         }
         CliOutcome::Error(msg) => {
@@ -252,6 +261,14 @@ mod tests {
         assert!(matches!(
             parse_cli_args(args(&["c989m-gui", "--help"])),
             CliOutcome::Help
+        ));
+        assert!(matches!(
+            parse_cli_args(args(&["c989m-gui", "--version"])),
+            CliOutcome::Version
+        ));
+        assert!(matches!(
+            parse_cli_args(args(&["c989m-gui", "-V"])),
+            CliOutcome::Version
         ));
         assert!(matches!(
             parse_cli_args(args(&["c989m-gui", "-h"])),

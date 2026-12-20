@@ -8,6 +8,7 @@ import pathlib
 import sys
 from typing import Sequence
 
+from c989m import __version__
 from c989m.codec import (
     LIGHT_NAMES,
     WHEEL_NAMES,
@@ -274,6 +275,7 @@ def cmd_backup(dev: C989MDevice, args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="c989mctl", description="Cloud Nine C989M Linux controller")
+    ap.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
     ap.add_argument("-d", "--device", help="Override /dev/hidrawX path")
     ap.add_argument(
         "--force-device",

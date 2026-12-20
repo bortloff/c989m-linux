@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "c989m-linux"
-version = "0.2.0"
+version = "1.2.0"
 description = "Linux control CLI, protocol library, and declarative profile manager for the Cloud Nine C989M (ErgoFS) keyboard"
 readme = "README.md"
 license = "MIT"

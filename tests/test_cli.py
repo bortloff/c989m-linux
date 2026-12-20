@@ -421,6 +421,12 @@ bindings = { CAPSLOCK = "esc", M1 = "f13" }
             for token in expected:
                 self.assertIn(token, help_buf.getvalue())
 
+        ver_buf = io.StringIO()
+        with self.assertRaises(SystemExit) as cm, contextlib.redirect_stdout(ver_buf):
+            main(["--version"])
+        self.assertEqual(cm.exception.code, 0)
+        self.assertEqual(ver_buf.getvalue().strip(), "c989mctl 1.2.0")
+
         err_buf = io.StringIO()
         with mock.patch("c989m.cli.run_cli", side_effect=PermissionError("denied")), \
              contextlib.redirect_stderr(err_buf):

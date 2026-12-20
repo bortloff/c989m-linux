@@ -41,7 +41,7 @@ c989m-linux/
 ├── examples/                              # Shared declarative profile fixtures (examples/profile.toml)
 └── rust/
     ├── .cargo/config.toml                 # Multi-threaded LLVM ld.lld link flag on Linux x86_64
-    ├── Cargo.toml                         # Workspace root (v0.2.0+, Edition 2024, rust-version 1.89, fat LTO + panic=abort)
+    ├── Cargo.toml                         # Workspace root (v1.2.0, Edition 2024, rust-version 1.89, fat LTO + panic=abort)
     ├── Cargo.lock
     ├── assets/
     │   ├── fonts/

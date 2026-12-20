@@ -198,7 +198,7 @@ checksum = "8f1fe948ff07f4bd06c30984e69f5b4899c516a3ef74f34df92a2df2ab535495"
 
 [[package]]
 name = "c989m-core"
-version = "0.2.0"
+version = "1.2.0"
 dependencies = [
  "directories",
  "flate2",
@@ -215,7 +215,7 @@ dependencies = [
 
 [[package]]
 name = "c989m-gui"
-version = "0.2.0"
+version = "1.2.0"
 dependencies = [
  "c989m-core",
  "eframe",

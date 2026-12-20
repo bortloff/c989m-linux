@@ -7,7 +7,7 @@
 #   C989M_SRC_DIR=/path/to/c989m-linux makepkg -p PKGBUILD-gui -si
 
 pkgname=c989m-gui
-pkgver=0.2.0
+pkgver=1.2.0
 pkgrel=1
 pkgdesc="Native Rust + egui desktop configurator and firmware updater for the Cloud Nine C989M (ErgoFS) keyboard"
 arch=('x86_64' 'aarch64')
