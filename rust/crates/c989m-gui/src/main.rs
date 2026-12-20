@@ -13,6 +13,7 @@ mod views;
 mod widgets;
 mod worker;
 
+#[cfg(feature = "screenshot-driver")]
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -47,8 +48,19 @@ where
                 if dir.trim().is_empty() {
                     return CliOutcome::Error("--screenshot-dir path cannot be empty".to_owned());
                 }
-                config.screenshot_dir = Some(PathBuf::from(dir));
-                config.demo_mode = true;
+                #[cfg(feature = "screenshot-driver")]
+                {
+                    config.screenshot_dir = Some(PathBuf::from(dir));
+                    config.demo_mode = true;
+                }
+                #[cfg(not(feature = "screenshot-driver"))]
+                {
+                    let _ = dir;
+                    return CliOutcome::Error(
+                        "--screenshot-dir is disabled in default builds (rebuild with `--features screenshot-driver`)"
+                            .to_owned(),
+                    );
+                }
             }
             "--licenses" | "-L" => {
                 return CliOutcome::Licenses;
@@ -63,9 +75,25 @@ where
                             "--screenshot-dir path cannot be empty".to_owned(),
                         );
                     }
-                    config.screenshot_dir = Some(PathBuf::from(dir));
-                    config.demo_mode = true;
-                } else {
+                    #[cfg(feature = "screenshot-driver")]
+                    {
+                        config.screenshot_dir = Some(PathBuf::from(dir));
+                        config.demo_mode = true;
+                    }
+                    #[cfg(not(feature = "screenshot-driver"))]
+                    {
+                        return CliOutcome::Error(
+                            "--screenshot-dir is disabled in default builds (rebuild with `--features screenshot-driver`)"
+                                .to_owned(),
+                        );
+                    }
+                }
+                #[cfg(feature = "screenshot-driver")]
+                if !other.starts_with("--screenshot-dir=") {
+                    return CliOutcome::Error(format!("Unknown argument: {other}"));
+                }
+                #[cfg(not(feature = "screenshot-driver"))]
+                {
                     return CliOutcome::Error(format!("Unknown argument: {other}"));
                 }
             }
@@ -126,16 +154,19 @@ fn main() -> ExitCode {
         }
     };
 
-    let mut viewport = egui::ViewportBuilder::default()
+    let viewport = egui::ViewportBuilder::default()
         .with_title("Cloud Nine C989M")
         .with_app_id("c989m-gui")
         .with_inner_size([1280.0, 800.0])
         .with_min_inner_size([1024.0, 680.0]);
-    if config.screenshot_dir.is_some() {
-        viewport = viewport
+    #[cfg(feature = "screenshot-driver")]
+    let viewport = if config.screenshot_dir.is_some() {
+        viewport
             .with_max_inner_size([1280.0, 800.0])
-            .with_resizable(false);
-    }
+            .with_resizable(false)
+    } else {
+        viewport
+    };
 
     let options = eframe::NativeOptions {
         viewport,
@@ -145,7 +176,7 @@ fn main() -> ExitCode {
     match eframe::run_native(
         "Cloud Nine C989M",
         options,
-        Box::new(move |cc| Ok(Box::new(C989mApp::new(cc, config)))),
+        Box::new(move |cc| Ok(Box::new(C989mApp::new(cc, &config)))),
     ) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
@@ -168,6 +199,7 @@ mod tests {
         match parse_cli_args(args(&["c989m-gui"])) {
             CliOutcome::Launch(cfg) => {
                 assert!(!cfg.demo_mode);
+                #[cfg(feature = "screenshot-driver")]
                 assert!(cfg.screenshot_dir.is_none());
             }
             _ => panic!("expected Launch"),
@@ -176,25 +208,41 @@ mod tests {
         match parse_cli_args(args(&["c989m-gui", "--demo"])) {
             CliOutcome::Launch(cfg) => {
                 assert!(cfg.demo_mode);
+                #[cfg(feature = "screenshot-driver")]
                 assert!(cfg.screenshot_dir.is_none());
             }
             _ => panic!("expected Launch"),
         }
 
-        match parse_cli_args(args(&["c989m-gui", "--screenshot-dir", "/tmp/shots"])) {
-            CliOutcome::Launch(cfg) => {
-                assert!(cfg.demo_mode);
-                assert_eq!(cfg.screenshot_dir, Some(PathBuf::from("/tmp/shots")));
+        #[cfg(feature = "screenshot-driver")]
+        {
+            match parse_cli_args(args(&["c989m-gui", "--screenshot-dir", "/tmp/shots"])) {
+                CliOutcome::Launch(cfg) => {
+                    assert!(cfg.demo_mode);
+                    assert_eq!(cfg.screenshot_dir, Some(PathBuf::from("/tmp/shots")));
+                }
+                _ => panic!("expected Launch"),
             }
-            _ => panic!("expected Launch"),
+
+            match parse_cli_args(args(&["c989m-gui", "--screenshot-dir=/tmp/shots2"])) {
+                CliOutcome::Launch(cfg) => {
+                    assert!(cfg.demo_mode);
+                    assert_eq!(cfg.screenshot_dir, Some(PathBuf::from("/tmp/shots2")));
+                }
+                _ => panic!("expected Launch"),
+            }
         }
 
-        match parse_cli_args(args(&["c989m-gui", "--screenshot-dir=/tmp/shots2"])) {
-            CliOutcome::Launch(cfg) => {
-                assert!(cfg.demo_mode);
-                assert_eq!(cfg.screenshot_dir, Some(PathBuf::from("/tmp/shots2")));
-            }
-            _ => panic!("expected Launch"),
+        #[cfg(not(feature = "screenshot-driver"))]
+        {
+            assert!(matches!(
+                parse_cli_args(args(&["c989m-gui", "--screenshot-dir", "/tmp/shots"])),
+                CliOutcome::Error(_)
+            ));
+            assert!(matches!(
+                parse_cli_args(args(&["c989m-gui", "--screenshot-dir=/tmp/shots2"])),
+                CliOutcome::Error(_)
+            ));
         }
 
         assert!(matches!(

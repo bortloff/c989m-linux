@@ -1,4 +1,12 @@
 ================================================================================
+Bundled Font Subsetting Notice (c989m-gui)
+================================================================================
+The embedded FiraSans-Regular.ttf, FiraSans-SemiBold.ttf, and DejaVuSansMono.ttf
+files are Unicode-subsetted (Latin-1 + UI punctuation/arrows/symbols) via
+rust/assets/fonts/subset-fonts.sh (`pyftsubset --name-IDs='*'`) and distributed
+under their original licenses below (SIL OFL-1.1 and DejaVu / Bitstream Vera).
+
+================================================================================
 Fira Sans (FiraSans-Regular.ttf, FiraSans-SemiBold.ttf) — SIL Open Font License 1.1
 ================================================================================
 Digitized data copyright 2012-2018: The Mozilla Foundation, Telefonica S.A., Carrois Corporate GbR and bBox Type GmbH.

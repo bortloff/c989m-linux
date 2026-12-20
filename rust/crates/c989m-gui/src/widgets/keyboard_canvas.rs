@@ -4,9 +4,11 @@
 //! across 4 visual modes (`Overview`, `Layout`, `Lighting`, `Probe`) with layered 3D keycaps,
 //! ambient LED bloom, auto-contrasting legends, click/drag painting, and rich hover tooltips.
 
+use std::borrow::Cow;
+
 use c989m_core::{
     KeyBinding, KeySlot, LED_SLOTS, LedSlot, LightMode, LightRecord, PhysicalKey, ProbeBatch,
-    ProbeEntry, Rgb, codec, keymap, layout, probe,
+    ProbeEntry, Rgb, codec, keymap, layout,
 };
 use egui::{
     Align2, Color32, CornerRadius, Frame, Id, Margin, Painter, Pos2, Rect, RichText, Sense, Shape,
@@ -134,9 +136,9 @@ impl ProbeHighlightMap {
     }
 }
 
-/// Resolve the currently selected [`ProbeBatch`] for `state` (if any).
+/// Resolve the currently selected [`ProbeBatch`] for `state` without per-frame batch rebuilds.
 pub(crate) fn active_probe_batch(state: &AppState) -> Option<ProbeBatch> {
-    let batches = probe::build_probe_batches(state.probe_group, 6).ok()?;
+    let batches = state.probe_batches();
     batches
         .get(state.probe_batch_index)
         .or_else(|| batches.first())
@@ -161,8 +163,8 @@ struct KeyVisual {
     border: Stroke,
     legend_color: Color32,
     sub_color: Color32,
-    primary_text: Option<String>,
-    secondary_text: Option<String>,
+    primary_text: Option<std::borrow::Cow<'static, str>>,
+    secondary_text: Option<std::borrow::Cow<'static, str>>,
     use_sun_icon: bool,
     selected_ring: bool,
     staged_dot: StagedDot,
@@ -587,20 +589,20 @@ fn global_mode_preview_rgb(key: &PhysicalKey, rec: LightRecord) -> Rgb {
     )
 }
 
-/// Format physical key primary + optional secondary legend cleanly.
-fn physical_legend(key: &PhysicalKey) -> (Option<String>, Option<String>, bool) {
+/// Format physical key primary + optional secondary legend without heap allocation.
+fn physical_legend(key: &PhysicalKey) -> (Option<&'static str>, Option<&'static str>, bool) {
     if key.id == "BACKLIGHT" {
         return (None, None, true);
     }
     match key.id {
-        "LSPACE" => (Some("L Space".to_owned()), None, false),
-        "RSPACE" => (Some("R Space".to_owned()), None, false),
-        "LFN" => (Some("LFn".to_owned()), None, false),
-        "RFN" => (Some("RFn".to_owned()), None, false),
-        "SELECT_ALL" => (Some("Sel".to_owned()), Some("All".to_owned()), false),
+        "LSPACE" => (Some("L Space"), None, false),
+        "RSPACE" => (Some("R Space"), None, false),
+        "LFN" => (Some("LFn"), None, false),
+        "RFN" => (Some("RFn"), None, false),
+        "SELECT_ALL" => (Some("Sel"), Some("All"), false),
         _ => {
-            let shifted_sub = key.sublabel.filter(|sub| sub.len() == 1).map(str::to_owned);
-            (Some(key.label.to_owned()), shifted_sub, false)
+            let shifted_sub = key.sublabel.filter(|sub| sub.len() == 1);
+            (Some(key.label), shifted_sub, false)
         }
     }
 }
@@ -663,8 +665,8 @@ fn compute_overview_visual(
     state: &AppState,
     active_rec: LightRecord,
     is_hovered: bool,
-    phys_primary: Option<String>,
-    phys_sub: Option<String>,
+    phys_primary: Option<&'static str>,
+    phys_sub: Option<&'static str>,
     use_sun_icon: bool,
 ) -> KeyVisual {
     let working_binding = key_keymap_binding(state.active_layer_table(), key);
@@ -697,14 +699,19 @@ fn compute_overview_visual(
         KeyLayer::Fn => theme::ACCENT_MAGENTA,
     };
 
+    let phys_primary = phys_primary.map(std::borrow::Cow::Borrowed);
+    let phys_sub = phys_sub.map(std::borrow::Cow::Borrowed);
     let (primary_text, secondary_text, legend_color, remapped_bar) = if key.locked {
         (phys_primary, phys_sub, theme::TEXT_PRIMARY, None)
     } else {
         match working_binding {
             None | Some(KeyBinding::Default) => (phys_primary, phys_sub, theme::TEXT_PRIMARY, None),
-            Some(KeyBinding::Blank) => {
-                (phys_primary, Some("—".to_owned()), theme::TEXT_MUTED, None)
-            }
+            Some(KeyBinding::Blank) => (
+                phys_primary,
+                Some(std::borrow::Cow::Borrowed("—")),
+                theme::TEXT_MUTED,
+                None,
+            ),
             Some(
                 binding @ (KeyBinding::Key { .. }
                 | KeyBinding::Mouse(_)
@@ -712,8 +719,8 @@ fn compute_overview_visual(
                 | KeyBinding::HostTrigger(_)
                 | KeyBinding::Raw(_)),
             ) => (
-                Some(binding.short_label()),
-                Some(key.label.to_owned()),
+                Some(std::borrow::Cow::Owned(binding.short_label())),
+                Some(std::borrow::Cow::Borrowed(key.label)),
                 layer_accent,
                 Some(layer_accent),
             ),
@@ -756,10 +763,11 @@ fn compute_layout_visual(
     key: &PhysicalKey,
     state: &AppState,
     is_hovered: bool,
-    phys_primary: Option<String>,
-    phys_sub: Option<String>,
+    phys_primary: Option<&'static str>,
+    phys_sub: Option<&'static str>,
     use_sun_icon: bool,
 ) -> KeyVisual {
+    let (phys_primary, phys_sub) = (phys_primary.map(Cow::Borrowed), phys_sub.map(Cow::Borrowed));
     let working_binding = key_keymap_binding(state.active_layer_table(), key);
     let snapshot_binding = key_keymap_binding(state.snapshot_layer_table(), key);
     let staged_diff = !key.locked && working_binding != snapshot_binding;
@@ -768,18 +776,17 @@ fn compute_layout_visual(
         .is_some_and(|s| state.selected_key_slot.is_some_and(|sel| sel.get() == s));
 
     if key.locked {
+        let face_fill = if is_hovered || selected {
+            Color32::from_rgb(0x46, 0x2A, 0x33)
+        } else {
+            theme::KEYCAP_LOCKED
+        };
+        let border_w = if selected { 1.6_f32 } else { 1.2_f32 };
         return KeyVisual {
             bloom: None,
             skirt_fill: Color32::from_rgb(0x2B, 0x19, 0x20),
-            face_fill: if is_hovered || selected {
-                Color32::from_rgb(0x46, 0x2A, 0x33)
-            } else {
-                theme::KEYCAP_LOCKED
-            },
-            border: Stroke::new(
-                if selected { 1.6_f32 } else { 1.2_f32 },
-                theme::KEYCAP_LOCKED_BORDER,
-            ),
+            face_fill,
+            border: Stroke::new(border_w, theme::KEYCAP_LOCKED_BORDER),
             legend_color: Color32::from_rgb(0xFD, 0xA4, 0xAF),
             sub_color: Color32::from_rgb(0xFB, 0x71, 0x85),
             primary_text: phys_primary,
@@ -809,7 +816,7 @@ fn compute_layout_visual(
             ),
             Some(KeyBinding::Blank) => (
                 phys_primary,
-                Some("OFF".to_owned()),
+                Some(std::borrow::Cow::Borrowed("OFF")),
                 theme::TEXT_MUTED,
                 Color32::from_rgb(0x23, 0x29, 0x36),
                 None,
@@ -821,8 +828,8 @@ fn compute_layout_visual(
                 | KeyBinding::HostTrigger(_)
                 | KeyBinding::Raw(_)),
             ) => (
-                Some(binding.short_label()),
-                Some(key.label.to_owned()),
+                Some(std::borrow::Cow::Owned(binding.short_label())),
+                Some(std::borrow::Cow::Borrowed(key.label)),
                 layer_accent,
                 lerp_color(theme::KEYCAP_FACE, layer_accent, 0.14),
                 Some(layer_accent),
@@ -872,10 +879,12 @@ fn compute_lighting_visual(
     state: &AppState,
     active_rec: LightRecord,
     is_hovered: bool,
-    phys_primary: Option<String>,
-    phys_sub: Option<String>,
+    phys_primary: Option<&'static str>,
+    phys_sub: Option<&'static str>,
     use_sun_icon: bool,
 ) -> KeyVisual {
+    let phys_primary = phys_primary.map(std::borrow::Cow::Borrowed);
+    let phys_sub = phys_sub.map(std::borrow::Cow::Borrowed);
     let is_user_define = active_rec.mode == LightMode::UserDefine;
     let working_led = key_led_rgb(state.working.lighting(), key);
     let snapshot_led = key_led_rgb(state.snapshot.lighting(), key);
@@ -961,10 +970,12 @@ fn compute_probe_visual(
     key: &PhysicalKey,
     probe_map: &ProbeHighlightMap,
     is_hovered: bool,
-    phys_primary: Option<String>,
-    phys_sub: Option<String>,
+    phys_primary: Option<&'static str>,
+    phys_sub: Option<&'static str>,
     use_sun_icon: bool,
 ) -> KeyVisual {
+    let phys_primary = phys_primary.map(std::borrow::Cow::Borrowed);
+    let phys_sub = phys_sub.map(std::borrow::Cow::Borrowed);
     if let Some((badge_num, rgb, _)) = key.slot.and_then(|s| probe_map.get(s)) {
         let led_col = theme::rgb_to_color32(rgb);
         let face_fill = lerp_color(theme::KEYCAP_FACE, led_col, 0.86);
@@ -1159,10 +1170,19 @@ fn paint_keycap_overlays(painter: &Painter, rect: Rect, unit: f32, outer_r: u8, 
         let bc = pos2(rect.right() - br * 0.45, rect.top() + br * 0.45);
         painter.circle_filled(bc, br, theme::BG_CANVAS);
         painter.circle_stroke(bc, br, Stroke::new(1.4_f32, badge_accent));
+        let badge_label = match num {
+            1 => "1",
+            2 => "2",
+            3 => "3",
+            4 => "4",
+            5 => "5",
+            6 => "6",
+            _ => "?",
+        };
         painter.text(
             bc,
             Align2::CENTER_CENTER,
-            num.to_string(),
+            badge_label,
             theme::font_mono((br * 1.25).clamp(7.0, 9.5)),
             theme::TEXT_PRIMARY,
         );

@@ -11,9 +11,15 @@ authors.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["wayland"]
+wayland = ["eframe/wayland"]
+x11 = ["eframe/x11"]
+screenshot-driver = ["dep:png"]
+
 [dependencies]
 c989m-core = { path = "../c989m-core" }
-eframe = { version = "0.33", default-features = false, features = ["glow", "wayland", "x11"] }
+eframe = { version = "0.33", default-features = false, features = ["glow"] }
 egui = { version = "0.33", default-features = false }
-png = "0.18"
+png = { version = "0.18", optional = true }
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }

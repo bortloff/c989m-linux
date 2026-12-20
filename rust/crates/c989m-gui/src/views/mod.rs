@@ -49,7 +49,6 @@ pub fn show_modals(ctx: &egui::Context, state: &AppState) -> Vec<UiAction> {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
-    use std::sync::Arc;
 
     use c989m_core::{
         BcdVersion, CheckStatus, DiagnosticCheck, FIRMWARE_IMAGE_SIZE, FirmwareContainerFormat,
@@ -211,13 +210,7 @@ mod tests {
                 errors: Vec::new(),
                 warnings: Vec::new(),
             },
-            image: Some({
-                let boxed: Box<[u8; FIRMWARE_IMAGE_SIZE]> = vec![0u8; FIRMWARE_IMAGE_SIZE]
-                    .into_boxed_slice()
-                    .try_into()
-                    .unwrap();
-                Arc::from(boxed)
-            }),
+            image_ready: true,
         });
         state.firmware_flash = FirmwareFlashState::Confirming;
         let _ = ctx.run(input, |ctx| {

@@ -1047,7 +1047,7 @@ pub(crate) fn can_open_firmware_modal(state: &AppState) -> bool {
         && state
             .staged_firmware
             .as_ref()
-            .is_some_and(|staged| staged.inspection.valid && staged.image.is_some())
+            .is_some_and(|staged| staged.inspection.valid && staged.image_ready)
 }
 
 pub(crate) fn format_container_source(insp: &FirmwareInspection) -> String {
@@ -1126,20 +1126,11 @@ pub(crate) fn format_settings_hex(bytes: &[u8; 64]) -> String {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
-    use std::sync::Arc;
 
     use c989m_core::{BcdVersion, FIRMWARE_IMAGE_SIZE, FirmwareContainerFormat};
 
     use super::*;
     use crate::state::BusyProgress;
-
-    fn heap_zero_firmware_image() -> Arc<[u8; FIRMWARE_IMAGE_SIZE]> {
-        let boxed: Box<[u8; FIRMWARE_IMAGE_SIZE]> = vec![0u8; FIRMWARE_IMAGE_SIZE]
-            .into_boxed_slice()
-            .try_into()
-            .unwrap();
-        Arc::from(boxed)
-    }
 
     fn sample_inspection(valid: bool) -> FirmwareInspection {
         FirmwareInspection {
@@ -1229,14 +1220,14 @@ mod tests {
         state.staged_firmware = Some(StagedFirmwarePackage {
             path: PathBuf::from("/tmp/bad.bin"),
             inspection: sample_inspection(false),
-            image: None,
+            image_ready: false,
         });
         assert!(!can_open_firmware_modal(&state));
 
         state.staged_firmware = Some(StagedFirmwarePackage {
             path: PathBuf::from("/tmp/C989_FW_Upgrade_V1.82.exe"),
             inspection: sample_inspection(true),
-            image: Some(heap_zero_firmware_image()),
+            image_ready: true,
         });
         assert!(can_open_firmware_modal(&state));
 
@@ -1272,7 +1263,7 @@ mod tests {
         state.staged_firmware = Some(StagedFirmwarePackage {
             path: PathBuf::from("/tmp/C989_FW_Upgrade_V1.82.exe"),
             inspection: sample_inspection(true),
-            image: Some(heap_zero_firmware_image()),
+            image_ready: true,
         });
         state.show_license_modal = true;
 

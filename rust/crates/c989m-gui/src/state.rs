@@ -5,22 +5,28 @@
 //! every state mutation, undo snapshot, diff recomputation, and worker command dispatch
 //! flows through [`AppState::reduce`] and [`AppState::apply_worker_event`].
 
+use std::borrow::Cow;
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use c989m_core::{
-    BcdVersion, Brightness, DeviceDiff, DeviceInfoReport, DeviceTables, FACTORY_TABLE_TAIL_OFFSETS,
-    FIRMWARE_IMAGE_SIZE, FIRMWARE_TOTAL_PAGES, FirmwareContainerFormat, FirmwareInspection,
-    FirmwarePhase, FirmwareUpdateReport, HostDiagnostics, KEYMAP_SLOTS, KeyBinding, KeySlot,
-    LED_SLOTS, LedSlot, LightMode, LightRecord, LightingZone, OEM_ENTER_ISP_MAGIC, PID_C989M,
-    ProbeGroup, ProfileEntry, ProfileFormat, ProfileLibrary, ProfileMeta, RestoreReport, Rgb,
-    SONIX_CS1_FOOTER_LE, SharedFirmwareImage, Speed, TAIL_MAGIC, TableId, VID_SONIX, WheelFunc,
-    WheelSlotIndex, backup, codec, diff, firmware, probe, profile,
+    BcdVersion, Brightness, DeviceDiff, DeviceInfoReport, DeviceTables, FIRMWARE_TOTAL_PAGES,
+    FirmwareInspection, FirmwarePhase, FirmwareUpdateReport, HostDiagnostics, KEYMAP_SLOTS,
+    KeyBinding, KeySlot, LED_SLOTS, LedSlot, LightMode, LightRecord, LightingZone, PID_C989M,
+    ProbeBatch, ProbeGroup, ProfileEntry, ProfileFormat, ProfileLibrary, ProfileMeta,
+    RestoreReport, Rgb, Speed, TableId, VID_SONIX, WheelFunc, WheelSlotIndex, backup, codec, diff,
+    probe, profile,
 };
+#[cfg(test)]
+use c989m_core::{
+    FACTORY_TABLE_TAIL_OFFSETS, OEM_ENTER_ISP_MAGIC, SONIX_CS1_FOOTER_LE, SharedFirmwareImage,
+    TAIL_MAGIC, firmware,
+};
+#[cfg(any(test, feature = "screenshot-driver"))]
+use c989m_core::{FIRMWARE_IMAGE_SIZE, FirmwareContainerFormat};
 
 use crate::worker::{DialogResult, WorkerCmd, WorkerEvent};
 
@@ -72,6 +78,7 @@ impl NavTab {
     }
 
     /// Deterministic lowercase slug used by `--screenshot-dir` capture mode.
+    #[cfg(feature = "screenshot-driver")]
     pub const fn slug(self) -> &'static str {
         match self {
             Self::Profiles => "profiles",
@@ -154,14 +161,17 @@ impl FirmwareInfo {
 }
 
 /// Pre-flight inspected firmware container staged in `System -> Firmware Update & Recovery`.
+///
+/// The `64 KiB` binary image itself stays owned exclusively by the background worker thread
+/// (`zero` shared binary memory across UI and worker threads).
 #[derive(Debug, Clone)]
 pub struct StagedFirmwarePackage {
     /// Path to the user-selected `.exe`, `.hex`, or `.bin` firmware container.
     pub path: PathBuf,
     /// Offline `SR-7` structural and authenticity inspection report.
     pub inspection: FirmwareInspection,
-    /// Decoded `0x00`-filled `64 KiB` image (`Some(_)` iff `inspection.valid == true`).
-    pub image: Option<SharedFirmwareImage>,
+    /// `true` iff `inspection.valid == true` and the worker staged the `64 KiB` payload.
+    pub image_ready: bool,
 }
 
 /// Lifecycle state of the dedicated non-skippable Firmware Flash Confirmation & Progress Modal.
@@ -678,6 +688,9 @@ pub struct AppState {
     pub active_profile_path: Option<PathBuf>,
     /// Selected LED Tester slot group.
     pub probe_group: ProbeGroup,
+    /// Cached LED Tester batches for `cached_probe_group` (avoids per-frame batch rebuilds).
+    cached_probe_group: ProbeGroup,
+    cached_probe_batches: Vec<ProbeBatch>,
     /// Selected 0-based batch index within `probe_group`.
     pub probe_batch_index: usize,
     /// Brightness used when lighting an LED Tester batch (`1..=6`).
@@ -758,6 +771,9 @@ impl AppState {
             profiles: Vec::new(),
             active_profile_path: None,
             probe_group: ProbeGroup::Numpad,
+            cached_probe_group: ProbeGroup::Numpad,
+            cached_probe_batches: probe::build_probe_batches(ProbeGroup::Numpad, 6)
+                .unwrap_or_default(),
             probe_batch_index: 0,
             probe_brightness: Brightness::clamped(5),
             probe_active_backup,
@@ -1140,7 +1156,17 @@ impl AppState {
         !self.toasts.is_empty()
     }
 
+    /// Borrow cached LED Tester batches for `self.probe_group` without per-frame heap rebuilds.
+    pub fn probe_batches(&self) -> Cow<'_, [ProbeBatch]> {
+        if self.cached_probe_group == self.probe_group {
+            Cow::Borrowed(&self.cached_probe_batches)
+        } else {
+            Cow::Owned(probe::build_probe_batches(self.probe_group, 6).unwrap_or_default())
+        }
+    }
+
     /// Reset `snapshot` and `working` back to the clean bundled demo baseline.
+    #[cfg(any(test, feature = "screenshot-driver"))]
     pub fn reset_to_clean_demo(&mut self) {
         let base = DeviceTables::demo_baseline();
         self.snapshot = base.clone();
@@ -1179,6 +1205,7 @@ impl AppState {
     }
 
     /// Stage a vivid `UserDefine` per-key RGB showcase for `--screenshot-dir` capture (`lighting.png`).
+    #[cfg(feature = "screenshot-driver")]
     pub fn stage_screenshot_lighting(&mut self) {
         self.reset_to_clean_demo();
         self.activate_light_mode_raw(LightMode::UserDefine);
@@ -1205,6 +1232,7 @@ impl AppState {
     }
 
     /// Stage realistic Top + Lighting diffs for `--screenshot-dir` capture (`apply_modal.png`).
+    #[cfg(feature = "screenshot-driver")]
     pub fn stage_screenshot_apply_modal(&mut self) {
         self.reset_to_clean_demo();
         if let (Ok(m1), Ok(binding)) = (KeySlot::new(17), KeyBinding::parse("ctrl+shift+t")) {
@@ -1232,6 +1260,7 @@ impl AppState {
     }
 
     /// Construct a deterministic `0x00`-filled `64 KiB` C989M `v1.82` (`0x7855`) firmware image on the heap.
+    #[cfg(test)]
     pub(crate) fn synthetic_v1_82_firmware_image() -> Option<SharedFirmwareImage> {
         let mut buf = vec![0u8; FIRMWARE_IMAGE_SIZE];
         buf[0..4].copy_from_slice(&0x2000_1658u32.to_le_bytes());
@@ -1264,6 +1293,7 @@ impl AppState {
 
     /// Stage a verified `C989_FW_Upgrade_V1.82.exe` (`v1.82` / `0x7855`) package in
     /// [`FirmwareFlashState::Confirming`] on [`NavTab::System`] for `--screenshot-dir` (`firmware_modal.png`).
+    #[cfg(any(test, feature = "screenshot-driver"))]
     pub fn stage_screenshot_firmware_modal(&mut self) {
         self.reset_to_clean_demo();
         self.connection = ConnectionMode::Demo;
@@ -1296,7 +1326,7 @@ impl AppState {
                 errors: Vec::new(),
                 warnings: Vec::new(),
             },
-            image: Self::synthetic_v1_82_firmware_image(),
+            image_ready: true,
         });
         self.active_tab = NavTab::System;
         self.firmware_flash = FirmwareFlashState::Confirming;
@@ -1800,10 +1830,13 @@ impl AppState {
             }
             UiAction::SelectProbeGroup(group) => {
                 self.probe_group = group;
+                self.cached_probe_group = group;
+                self.cached_probe_batches =
+                    probe::build_probe_batches(group, 6).unwrap_or_default();
                 self.probe_batch_index = 0;
             }
             UiAction::SelectProbeBatch(idx) => {
-                let count = probe::build_probe_batches(self.probe_group, 6).map_or(0, |b| b.len());
+                let count = self.probe_batches().len();
                 self.probe_batch_index = if count == 0 {
                     0
                 } else {
@@ -1921,6 +1954,7 @@ impl AppState {
                 if !self.is_firmware_running() {
                     self.staged_firmware = None;
                     self.firmware_flash = FirmwareFlashState::Idle;
+                    effects.push(AppEffect::Worker(WorkerCmd::ClearStagedFirmware));
                 }
             }
             UiAction::SetFirmwarePreserveConfig(preserve) => {
@@ -1944,7 +1978,7 @@ impl AppState {
                     && self
                         .staged_firmware
                         .as_ref()
-                        .is_some_and(|pkg| pkg.inspection.valid && pkg.image.is_some())
+                        .is_some_and(|pkg| pkg.inspection.valid && pkg.image_ready)
                 {
                     self.firmware_flash = FirmwareFlashState::Confirming;
                 }
@@ -1959,7 +1993,7 @@ impl AppState {
                     && !self.is_firmware_running()
                     && let Some(pkg) = &self.staged_firmware
                     && pkg.inspection.valid
-                    && let Some(image) = &pkg.image
+                    && pkg.image_ready
                 {
                     self.firmware_flash = FirmwareFlashState::Running {
                         phase: FirmwarePhase::BackingUpTables,
@@ -1970,7 +2004,7 @@ impl AppState {
                     };
                     effects.push(AppEffect::Worker(WorkerCmd::StartFirmwareUpdate {
                         path: pkg.path.clone(),
-                        image: Arc::clone(image),
+                        image: None,
                         expected_checksum: pkg.inspection.halfword_checksum16,
                         preserve_config: self.firmware_preserve_config,
                         restore_from: self.firmware_restore_dir.clone(),
@@ -1980,7 +2014,7 @@ impl AppState {
             UiAction::RetryFirmwareInBootRom => {
                 if let FirmwareFlashState::HeldInBootRom { backup_dir, .. } = &self.firmware_flash
                     && let Some(pkg) = &self.staged_firmware
-                    && let Some(image) = &pkg.image
+                    && pkg.image_ready
                 {
                     let preserved_dir = backup_dir.clone();
                     self.firmware_flash = FirmwareFlashState::Running {
@@ -1991,7 +2025,7 @@ impl AppState {
                         started_at: Instant::now(),
                     };
                     effects.push(AppEffect::Worker(WorkerCmd::RetryBootRomFlash {
-                        image: Arc::clone(image),
+                        image: None,
                         expected_checksum: pkg.inspection.halfword_checksum16,
                         preserve_config: self.firmware_preserve_config,
                         backup_dir: preserved_dir,
@@ -2317,11 +2351,11 @@ impl AppState {
             WorkerEvent::FirmwareInspected { path, result } => {
                 self.busy = None;
                 match result {
-                    Ok((inspection, image)) => {
+                    Ok((inspection, image_ready)) => {
                         self.staged_firmware = Some(StagedFirmwarePackage {
                             path,
                             inspection,
-                            image,
+                            image_ready,
                         });
                     }
                     Err(err) => {

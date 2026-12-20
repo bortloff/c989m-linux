@@ -93,12 +93,14 @@ pub enum WorkerCmd {
         /// Path to the candidate firmware file.
         path: PathBuf,
     },
+    /// Drop any previously staged `64 KiB` firmware image owned by the worker thread.
+    ClearStagedFirmware,
     /// Execute the 10-stage firmware update / BootROM recovery pipeline (or Demo simulation).
     StartFirmwareUpdate {
         /// Source firmware package path.
         path: PathBuf,
-        /// Validated `0x00`-filled `64 KiB` firmware image.
-        image: SharedFirmwareImage,
+        /// Optional single-owner `64 KiB` image override (when `None`, uses worker-owned staged image).
+        image: Option<SharedFirmwareImage>,
         /// Expected 16-bit LE halfword checksum (`0x7855` for `v1.82`).
         expected_checksum: u16,
         /// Preserve and restore 5 runtime tables after reboot (`false` = `--factory-defaults`).
@@ -108,8 +110,8 @@ pub enum WorkerCmd {
     },
     /// Retry programming directly in Mask-ROM ISP mode after an `SR-10` pre-`0x07` hold.
     RetryBootRomFlash {
-        /// Validated `0x00`-filled `64 KiB` firmware image.
-        image: SharedFirmwareImage,
+        /// Optional single-owner `64 KiB` image override (when `None`, uses worker-owned staged image).
+        image: Option<SharedFirmwareImage>,
         /// Expected 16-bit LE halfword checksum.
         expected_checksum: u16,
         /// Preserve and restore 5 runtime tables after reboot.
@@ -240,8 +242,8 @@ pub enum WorkerEvent {
     FirmwareInspected {
         /// Inspected file path.
         path: PathBuf,
-        /// Inspection report and optional validated `64 KiB` image, or error description.
-        result: Result<(FirmwareInspection, Option<SharedFirmwareImage>), String>,
+        /// Inspection report and whether the worker staged a valid `64 KiB` image, or error description.
+        result: Result<(FirmwareInspection, bool), String>,
     },
     /// Real-time milestone and `1..=1,024` page progress update during firmware programming.
     FirmwarePhaseProgress {
@@ -684,12 +686,15 @@ fn handle_protocol_error(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn worker_loop(
     mut backend: Option<ActiveBackend>,
     cmd_rx: &Receiver<WorkerCmd>,
     tx: &Sender<WorkerEvent>,
     repaint: &Arc<dyn Fn() + Send + Sync>,
 ) {
+    let mut staged_image: Option<SharedFirmwareImage> = None;
+
     while let Ok(cmd) = cmd_rx.recv() {
         match cmd {
             WorkerCmd::ConnectLive { fallback_to_demo } => {
@@ -752,9 +757,10 @@ fn worker_loop(
                 emit_event(tx, repaint, WorkerEvent::Diagnostics(diag));
             }
             WorkerCmd::InspectFirmware { path } => {
-                let result =
-                    firmware::inspect_firmware_file(&path, false).map_err(|err| err.to_string());
-                emit_event(tx, repaint, WorkerEvent::FirmwareInspected { path, result });
+                handle_inspect_firmware(path, &mut staged_image, tx, repaint);
+            }
+            WorkerCmd::ClearStagedFirmware => {
+                staged_image = None;
             }
             WorkerCmd::StartFirmwareUpdate {
                 path,
@@ -762,10 +768,11 @@ fn worker_loop(
                 expected_checksum,
                 preserve_config,
                 restore_from,
-            } => handle_start_firmware_update(
+            } => dispatch_staged_start_firmware(
                 &mut backend,
+                &mut staged_image,
                 &path,
-                &image,
+                image,
                 expected_checksum,
                 preserve_config,
                 restore_from.as_deref(),
@@ -777,9 +784,10 @@ fn worker_loop(
                 expected_checksum,
                 preserve_config,
                 backup_dir,
-            } => handle_retry_bootrom_flash(
+            } => dispatch_staged_retry_firmware(
                 &mut backend,
-                &image,
+                &mut staged_image,
+                image,
                 expected_checksum,
                 preserve_config,
                 backup_dir.as_deref(),
@@ -788,6 +796,100 @@ fn worker_loop(
             ),
             WorkerCmd::Shutdown => break,
         }
+    }
+}
+
+fn handle_inspect_firmware(
+    path: PathBuf,
+    staged_image: &mut Option<SharedFirmwareImage>,
+    tx: &Sender<WorkerEvent>,
+    repaint: &Arc<dyn Fn() + Send + Sync>,
+) {
+    let result = match firmware::inspect_firmware_file(&path, false) {
+        Ok((insp, maybe_img)) => {
+            let ready = maybe_img.is_some();
+            *staged_image = maybe_img;
+            Ok((insp, ready))
+        }
+        Err(err) => {
+            *staged_image = None;
+            Err(err.to_string())
+        }
+    };
+    emit_event(tx, repaint, WorkerEvent::FirmwareInspected { path, result });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_staged_start_firmware(
+    backend: &mut Option<ActiveBackend>,
+    staged_image: &mut Option<SharedFirmwareImage>,
+    path: &std::path::Path,
+    override_image: Option<SharedFirmwareImage>,
+    expected_checksum: u16,
+    preserve_config: bool,
+    restore_from: Option<&std::path::Path>,
+    tx: &Sender<WorkerEvent>,
+    repaint: &Arc<dyn Fn() + Send + Sync>,
+) {
+    if let Some(img) = override_image {
+        *staged_image = Some(img);
+    }
+    if let Some(img) = staged_image.as_ref() {
+        handle_start_firmware_update(
+            backend,
+            path,
+            img,
+            expected_checksum,
+            preserve_config,
+            restore_from,
+            tx,
+            repaint,
+        );
+    } else {
+        emit_event(
+            tx,
+            repaint,
+            WorkerEvent::Error {
+                title: "Firmware Update Failed".to_owned(),
+                detail: "No validated firmware image is staged on the worker.".to_owned(),
+            },
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_staged_retry_firmware(
+    backend: &mut Option<ActiveBackend>,
+    staged_image: &mut Option<SharedFirmwareImage>,
+    override_image: Option<SharedFirmwareImage>,
+    expected_checksum: u16,
+    preserve_config: bool,
+    backup_dir: Option<&std::path::Path>,
+    tx: &Sender<WorkerEvent>,
+    repaint: &Arc<dyn Fn() + Send + Sync>,
+) {
+    if let Some(img) = override_image {
+        *staged_image = Some(img);
+    }
+    if let Some(img) = staged_image.as_ref() {
+        handle_retry_bootrom_flash(
+            backend,
+            img,
+            expected_checksum,
+            preserve_config,
+            backup_dir,
+            tx,
+            repaint,
+        );
+    } else {
+        emit_event(
+            tx,
+            repaint,
+            WorkerEvent::Error {
+                title: "BootROM Retry Failed".to_owned(),
+                detail: "No validated firmware image is staged on the worker.".to_owned(),
+            },
+        );
     }
 }
 
@@ -2174,7 +2276,7 @@ mod tests {
         let adjust = 0x7855u16.wrapping_sub(current);
         buf[0x0100..0x0102].copy_from_slice(&adjust.to_le_bytes());
         assert_eq!(c989m_core::halfword_checksum16(&buf), 0x7855);
-        Arc::from(buf)
+        buf
     }
 
     #[test]
@@ -2201,16 +2303,16 @@ mod tests {
         {
             WorkerEvent::FirmwareInspected { path, result } => {
                 assert_eq!(path, valid_bin);
-                let (insp, img) = result.expect("valid inspection");
+                let (insp, ready) = result.expect("valid inspection");
                 assert!(insp.valid);
                 assert_eq!(insp.bcd_version, Some(c989m_core::BcdVersion::V1_82));
                 assert_eq!(insp.halfword_checksum16, 0x7855);
-                assert!(img.is_some());
+                assert!(ready);
             }
             other => panic!("expected FirmwareInspected, got {other:?}"),
         }
 
-        // 2. Invalid image -> valid == false, image == None, SR-7.6 error populated
+        // 2. Invalid image -> valid == false, ready == false, SR-7.6 error populated
         worker.send(WorkerCmd::InspectFirmware {
             path: invalid_bin.clone(),
         });
@@ -2220,10 +2322,10 @@ mod tests {
         {
             WorkerEvent::FirmwareInspected { path, result } => {
                 assert_eq!(path, invalid_bin);
-                let (insp, img) = result.expect("structured SR-7 rejection");
+                let (insp, ready) = result.expect("structured SR-7 rejection");
                 assert!(!insp.valid);
                 assert!(!insp.cs1_footer_ok);
-                assert!(img.is_none());
+                assert!(!ready);
             }
             other => panic!("expected FirmwareInspected, got {other:?}"),
         }
@@ -2244,7 +2346,7 @@ mod tests {
         // 1. preserve_config = true -> streams all 1,024 pages & restores custom keymap
         worker.send(WorkerCmd::StartFirmwareUpdate {
             path: PathBuf::from("C989_FW_Upgrade_V1.82.exe"),
-            image: Arc::clone(&image),
+            image: Some(image),
             expected_checksum: 0x7855,
             preserve_config: true,
             restore_from: None,
@@ -2295,10 +2397,10 @@ mod tests {
             Some(c989m_core::BcdVersion::V1_82)
         );
 
-        // 2. preserve_config = false (factory defaults) -> leaves factory Default on M1
+        // 2. preserve_config = false (factory defaults) -> reuses worker-owned staged image (None)
         worker.send(WorkerCmd::StartFirmwareUpdate {
             path: PathBuf::from("C989_FW_Upgrade_V1.82.exe"),
-            image,
+            image: None,
             expected_checksum: 0x7855,
             preserve_config: false,
             restore_from: None,
@@ -2340,7 +2442,7 @@ mod tests {
         );
         cold_worker.send(WorkerCmd::StartFirmwareUpdate {
             path: PathBuf::from("C989_FW_Upgrade_V1.82.exe"),
-            image,
+            image: Some(image),
             expected_checksum: 0x7855,
             preserve_config: false, // restore_from overrides preserve_config in BootROM recovery
             restore_from: Some(cold_backup_dir),
@@ -2385,7 +2487,7 @@ mod tests {
 
         hold_worker.send(WorkerCmd::StartFirmwareUpdate {
             path: PathBuf::from("C989_FW_Upgrade_V1.82.exe"),
-            image: Arc::clone(&image),
+            image: Some(image),
             expected_checksum: 0x7855,
             preserve_config: true,
             restore_from: None,
@@ -2414,7 +2516,7 @@ mod tests {
         assert!(backup::is_complete_fw_backup_dir(&hold_backup_dir));
 
         hold_worker.send(WorkerCmd::RetryBootRomFlash {
-            image,
+            image: None,
             expected_checksum: 0x7855,
             preserve_config: true,
             backup_dir: held_backup,

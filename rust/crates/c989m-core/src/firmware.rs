@@ -16,7 +16,6 @@ use std::fmt;
 use std::fs;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use object::LittleEndian as LE;
@@ -38,8 +37,8 @@ use crate::validation::{self, ValidationError};
 
 /// Exact decoded `SN32F248B` internal NOR flash image size (`64 KiB` = `1,024 × 64 B` pages).
 pub const FIRMWARE_IMAGE_SIZE: usize = 65_536;
-/// Heap-allocated, thread-safe `64 KiB` (`65,536 B`) firmware image shared across UI and worker threads.
-pub type SharedFirmwareImage = Arc<[u8; FIRMWARE_IMAGE_SIZE]>;
+/// Single-owner heap-allocated `64 KiB` (`65,536 B`) firmware image (`zero` atomic refcount sharing).
+pub type SharedFirmwareImage = Box<[u8; FIRMWARE_IMAGE_SIZE]>;
 /// Fixed SONiX Mask-ROM ISP flash page / HID Feature Report chunk size in bytes.
 pub const FIRMWARE_PAGE_SIZE: usize = 64;
 /// Total number of `64 B` flash pages in `SN32F248B` internal NOR flash.
@@ -1693,11 +1692,9 @@ pub fn decode_firmware_container(raw: &[u8]) -> Result<DecodedFirmware, Firmware
     )))
 }
 
-/// Convert a decoded image into a heap-allocated [`SharedFirmwareImage`] (`None` if not `64 KiB`).
+/// Convert a decoded image into a single-owner heap-allocated [`SharedFirmwareImage`] (`None` if not `64 KiB`).
 pub fn shared_image_from_slice(image: &[u8]) -> Option<SharedFirmwareImage> {
-    let boxed: Box<[u8; FIRMWARE_IMAGE_SIZE]> =
-        image.to_vec().into_boxed_slice().try_into().ok()?;
-    Some(Arc::from(boxed))
+    image.to_vec().into_boxed_slice().try_into().ok()
 }
 
 /// Inspect raw firmware container bytes (`.exe`, `.hex`, or `64 KiB` `.bin`) completely offline.

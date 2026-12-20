@@ -1,0 +1,5 @@
+# Multi-threaded LLVM lld linking on Linux x86_64 workstations.
+# Cargo compiles workspace dependency crates across all available logical CPU threads by default,
+# and ld.lld parallelizes the final ELF relocation/section link pass across cores.
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "link-arg=-fuse-ld=lld"]

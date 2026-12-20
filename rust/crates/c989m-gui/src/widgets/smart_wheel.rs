@@ -442,10 +442,17 @@ fn paint_color_orb(
     } else {
         theme::contrast_text_for(fill)
     };
+    let slot_label = match slot_num {
+        1 => "1",
+        2 => "2",
+        3 => "3",
+        4 => "4",
+        _ => "?",
+    };
     painter.text(
         center,
         Align2::CENTER_CENTER,
-        slot_num.to_string(),
+        slot_label,
         theme::font_semibold((radius * 1.05).clamp(9.5, 13.0)),
         fg,
     );

@@ -18,13 +18,13 @@ Native Linux configurator, CLI, SONiX `SN32F248B` firmware updater, kernel HID-B
 1. **Install build dependencies** (requires **Rust 1.89+** / Edition 2024 — use [`rustup`](https://rustup.rs/) on Ubuntu/Debian where distro `rustc` is older; tiling WMs like Hyprland/Sway also need `xdg-desktop-portal` plus a backend such as `xdg-desktop-portal-gtk` or `xdg-desktop-portal-hyprland` for native Save/Open dialogs):
    ```bash
    # Arch / CachyOS
-   sudo pacman -S --needed hidapi libxkbcommon wayland pkgconf libglvnd xdg-desktop-portal
+   sudo pacman -S --needed hidapi libxkbcommon wayland pkgconf libglvnd lld xdg-desktop-portal
 
    # Fedora
-   sudo dnf install hidapi-devel libxkbcommon-devel wayland-devel pkg-config libglvnd-devel xdg-desktop-portal
+   sudo dnf install hidapi-devel libxkbcommon-devel wayland-devel pkg-config libglvnd-devel lld xdg-desktop-portal
 
    # Ubuntu / Debian
-   sudo apt install libhidapi-dev libudev-dev libxkbcommon-dev libwayland-dev libegl-dev pkg-config xdg-desktop-portal
+   sudo apt install libhidapi-dev libudev-dev libxkbcommon-dev libwayland-dev libegl-dev pkg-config lld xdg-desktop-portal
    ```
 2. **Build `c989m-gui` and try it risk-free in Demo Mode** (no `udev` rule or keyboard required):
    ```bash
@@ -48,7 +48,7 @@ Native Linux configurator, CLI, SONiX `SN32F248B` firmware updater, kernel HID-B
 
 ## Why This Exists & Design Philosophy
 
-- **Small native desktop binary (~8.6 MiB stripped Rust):** Built with `egui`/`eframe` over native Wayland & X11 OpenGL and D-Bus `xdg-desktop-portal` file dialogs, with self-contained MIT & font license output (`c989m-gui --licenses`). Zero Electron, zero GTK, zero Qt, zero WebKit, zero OpenSSL.
+- **Lean Wayland-native desktop binary (~5.4 MiB stripped Rust):** Built with `egui`/`eframe` over native Wayland OpenGL (with optional `--features x11` support), D-Bus `xdg-desktop-portal` file dialogs, Unicode-subsetted English/UI fonts ([`rust/assets/fonts/subset-fonts.sh`](rust/assets/fonts/subset-fonts.sh)), Fat LTO + `panic = "abort"`, multi-threaded LLVM `lld` linking, and self-contained MIT & font license output (`c989m-gui --licenses`). Zero Electron, zero GTK, zero Qt, zero WebKit, zero OpenSSL.
 - **Zero background daemon:** Every keymap, lighting, per-key RGB, and Smart Wheel change is written directly to the keyboard's onboard SPI/NOR flash. Once applied, close the app and unplug/move the board anywhere.
 - **Hardware-safe 5-gate config flash pipeline (`SR-1`–`SR-5`):** SONiX firmware performs no flash write-bounds checks. Every table write from `c989m-core` and `c989mctl` passes five guardrails:
   1. **Strict 5-table structural validation** — verifies exact byte sizes, `0xaa 0x55` tail markers, all 20 lighting mode records, zero-padding regions, 144 `0x80` per-key LED prefixes, and Smart Wheel bounds (`0..5`) before touching USB.
@@ -197,6 +197,10 @@ Requires **Rust `1.89+`** (Edition 2024 — install via [`rustup`](https://rustu
 ```bash
 cd rust
 cargo build --release --locked -p c989m-gui
+
+# Optional Cargo features (fused off by default to keep the binary lean):
+#   --features x11                Enable legacy X11/GLX windowing alongside Wayland
+#   --features screenshot-driver  Enable deterministic `--screenshot-dir <dir>` PNG capture harness
 
 # Launch against your connected keyboard (or 0c45:7040 BootROM recovery; falls back to Demo Mode if unplugged)
 ./target/release/c989m-gui

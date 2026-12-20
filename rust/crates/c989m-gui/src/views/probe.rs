@@ -26,7 +26,7 @@ pub fn show(ui: &mut egui::Ui, state: &AppState) -> Vec<UiAction> {
     actions.extend(show_keyboard_canvas(ui, state, CanvasMode::Probe));
     ui.add_space(10.0);
 
-    let batches = probe::build_probe_batches(state.probe_group, 6).unwrap_or_default();
+    let batches = state.probe_batches();
     let total_group_leds: usize = batches.iter().map(|b| b.entries.len()).sum();
     let clamped_idx = if batches.is_empty() {
         0

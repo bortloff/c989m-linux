@@ -23,15 +23,13 @@ depends=(
 )
 makedepends=(
     'cargo'
+    'lld'
 )
 optdepends=(
-    'libx11: X11 session support'
-    'libxcursor: X11 session support'
-    'libxi: X11 session support'
-    'libxkbcommon-x11: X11 session support'
     'xdg-desktop-portal: native file dialogs over D-Bus'
     'c989m-linux: CLI controller, udev rules, and declarative profile tools'
     'udev-hid-bpf: attach HID-BPF descriptor patch for F13-F24'
+    'libx11: X11 session support (when built with --features x11)'
 )
 source=()
 sha256sums=()

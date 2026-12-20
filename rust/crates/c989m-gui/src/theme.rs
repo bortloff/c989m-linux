@@ -4,7 +4,7 @@
 #![allow(dead_code)]
 
 use std::f32::consts::TAU;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use c989m_core::Rgb;
 use egui::{
@@ -81,6 +81,10 @@ const FONT_MONO_BYTES: &[u8] = include_bytes!("../../../assets/fonts/DejaVuSansM
 /// Custom font family name for SemiBold headings and keycap legends.
 pub const FONT_FAMILY_SEMIBOLD: &str = "semibold";
 
+/// Cached [`FontFamily`] handle avoiding ~200 per-frame `Arc<str>` heap allocations across keycaps & chrome.
+static SEMIBOLD_FAMILY: LazyLock<FontFamily> =
+    LazyLock::new(|| FontFamily::Name(Arc::from(FONT_FAMILY_SEMIBOLD)));
+
 /// Build a proportional Regular [`FontId`].
 pub fn font_regular(size: f32) -> FontId {
     FontId::new(size, FontFamily::Proportional)
@@ -88,7 +92,7 @@ pub fn font_regular(size: f32) -> FontId {
 
 /// Build a SemiBold [`FontId`] for headings, pill CTAs, and crisp keycap legends.
 pub fn font_semibold(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name(Arc::from(FONT_FAMILY_SEMIBOLD)))
+    FontId::new(size, SEMIBOLD_FAMILY.clone())
 }
 
 /// Build a Monospace [`FontId`] for hex codes, slot coordinates, diffs, and shell commands.
@@ -150,7 +154,7 @@ pub fn apply_theme(ctx: &Context) {
         .or_default()
         .insert(0, "dejavu_mono".to_owned());
     fonts.families.insert(
-        FontFamily::Name(Arc::from(FONT_FAMILY_SEMIBOLD)),
+        SEMIBOLD_FAMILY.clone(),
         vec!["fira_semibold".to_owned(), "fira_regular".to_owned()],
     );
 

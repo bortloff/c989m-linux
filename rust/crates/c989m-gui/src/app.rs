@@ -2,20 +2,27 @@
 //! animated busy progress strip, floating toast stack, keyboard shortcuts,
 //! action/effect dispatcher, and deterministic `--screenshot-dir` capture driver.
 
+#[cfg(feature = "screenshot-driver")]
 use std::fs::{self, File};
+#[cfg(feature = "screenshot-driver")]
 use std::io::BufWriter;
+#[cfg(feature = "screenshot-driver")]
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use c989m_core::{HostDiagnostics, KeySlot, ProbeGroup, WheelSlotIndex};
+use c989m_core::HostDiagnostics;
+#[cfg(feature = "screenshot-driver")]
+use c989m_core::{KeySlot, ProbeGroup, WheelSlotIndex};
 use egui::{
     Align, Align2, Color32, CornerRadius, Frame, Key, Layout, Margin, Order, RichText, Sense,
     Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
 
+#[cfg(feature = "screenshot-driver")]
+use crate::state::FirmwareFlashState;
 use crate::state::{
-    self, AppEffect, AppState, BusyProgress, ConnectionMode, FirmwareFlashState, FirmwareInfo,
-    KeyLayer, NavTab, Toast, ToastTone, UiAction,
+    self, AppEffect, AppState, BusyProgress, ConnectionMode, FirmwareInfo, KeyLayer, NavTab, Toast,
+    ToastTone, UiAction,
 };
 use crate::theme::{self, IconKind};
 use crate::views;
@@ -28,6 +35,7 @@ pub struct AppLaunchConfig {
     /// Skip live USB probe and start directly in offline Demo Mode.
     pub demo_mode: bool,
     /// Deterministic headless/demo screenshot output directory (implies Demo Mode).
+    #[cfg(feature = "screenshot-driver")]
     pub screenshot_dir: Option<PathBuf>,
 }
 
@@ -35,16 +43,20 @@ pub struct AppLaunchConfig {
 pub struct C989mApp {
     state: AppState,
     worker: HidWorker,
+    #[cfg(feature = "screenshot-driver")]
     screenshot: Option<ScreenshotDriver>,
 }
 
 impl C989mApp {
     /// Initialize theme, state, background HID worker, and optional screenshot driver.
-    pub fn new(cc: &eframe::CreationContext<'_>, config: AppLaunchConfig) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, config: &AppLaunchConfig) -> Self {
         theme::apply_theme(&cc.egui_ctx);
 
         let worker = HidWorker::spawn(cc.egui_ctx.clone());
+        #[cfg(feature = "screenshot-driver")]
         let is_screenshot = config.screenshot_dir.is_some();
+        #[cfg(not(feature = "screenshot-driver"))]
+        let is_screenshot = false;
         let start_demo = config.demo_mode || is_screenshot;
 
         let mut state = if start_demo {
@@ -74,11 +86,13 @@ impl C989mApp {
             });
         }
 
-        let screenshot = config.screenshot_dir.map(ScreenshotDriver::new);
+        #[cfg(feature = "screenshot-driver")]
+        let screenshot = config.screenshot_dir.clone().map(ScreenshotDriver::new);
 
         Self {
             state,
             worker,
+            #[cfg(feature = "screenshot-driver")]
             screenshot,
         }
     }
@@ -465,6 +479,7 @@ impl eframe::App for C989mApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
 
+        #[cfg(feature = "screenshot-driver")]
         if let Some(driver) = &mut self.screenshot {
             driver.before_frame(ctx, &mut self.state);
         }
@@ -494,6 +509,7 @@ impl eframe::App for C989mApp {
 
         self.dispatch_actions(ctx, actions);
 
+        #[cfg(feature = "screenshot-driver")]
         if let Some(driver) = &mut self.screenshot {
             driver.after_frame(ctx);
         }
@@ -770,6 +786,7 @@ fn show_toast_card(ui: &mut Ui, toast: &Toast) -> bool {
 // Deterministic `--screenshot-dir` Capture Driver (9 PNG states)
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "screenshot-driver")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ScreenshotStep {
     Profiles,
@@ -783,6 +800,7 @@ enum ScreenshotStep {
     SetupModal,
 }
 
+#[cfg(feature = "screenshot-driver")]
 impl ScreenshotStep {
     const ALL: [Self; 9] = [
         Self::Profiles,
@@ -875,6 +893,7 @@ impl ScreenshotStep {
     }
 }
 
+#[cfg(feature = "screenshot-driver")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ScreenshotPhase {
     Prepare,
@@ -883,12 +902,14 @@ enum ScreenshotPhase {
     Done,
 }
 
+#[cfg(feature = "screenshot-driver")]
 struct ScreenshotDriver {
     dir: PathBuf,
     step_index: usize,
     phase: ScreenshotPhase,
 }
 
+#[cfg(feature = "screenshot-driver")]
 impl ScreenshotDriver {
     const SETTLE_FRAMES: u8 = 3;
 
@@ -959,6 +980,7 @@ impl ScreenshotDriver {
     }
 }
 
+#[cfg(feature = "screenshot-driver")]
 fn save_color_image_png(path: &Path, image: &egui::ColorImage) -> Result<(), String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -1101,6 +1123,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "screenshot-driver")]
     #[test]
     fn screenshot_step_always_forces_skip_apply_confirm_false_and_covers_all_9_frames() {
         assert_eq!(ScreenshotStep::ALL.len(), 9);

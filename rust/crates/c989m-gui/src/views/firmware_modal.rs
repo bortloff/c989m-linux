@@ -358,7 +358,7 @@ fn show_confirm_footer(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<Ui
     let pkg_ready = state
         .staged_firmware
         .as_ref()
-        .is_some_and(|s| s.inspection.valid && s.image.is_some());
+        .is_some_and(|s| s.inspection.valid && s.image_ready);
     let can_confirm = not_busy && device_ready && pkg_ready;
     let (cta_label, cta_style) = confirm_cta_label_and_style(state.connection);
 
@@ -692,7 +692,7 @@ fn show_held_in_bootrom_footer(ui: &mut egui::Ui, state: &AppState, actions: &mu
         && state
             .staged_firmware
             .as_ref()
-            .is_some_and(|s| s.inspection.valid && s.image.is_some());
+            .is_some_and(|s| s.inspection.valid && s.image_ready);
     ui.horizontal_wrapped(|ui| {
         ui.label(
             RichText::new(
@@ -896,7 +896,6 @@ pub(crate) fn default_fw_backup_template_display() -> String {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
-    use std::sync::Arc;
 
     use c989m_core::{
         BcdVersion, FIRMWARE_IMAGE_SIZE, FirmwareContainerFormat, FirmwareInspection, TableId,
@@ -930,13 +929,7 @@ mod tests {
                 errors: Vec::new(),
                 warnings: Vec::new(),
             },
-            image: Some({
-                let boxed: Box<[u8; FIRMWARE_IMAGE_SIZE]> = vec![0u8; FIRMWARE_IMAGE_SIZE]
-                    .into_boxed_slice()
-                    .try_into()
-                    .unwrap();
-                Arc::from(boxed)
-            }),
+            image_ready: true,
         }
     }
 

@@ -40,13 +40,15 @@ c989m-linux/
 ├── backups/                               # Baseline 5-table .bin dumps (shared Demo Mode & parity fixtures)
 ├── examples/                              # Shared declarative profile fixtures (examples/profile.toml)
 └── rust/
-    ├── Cargo.toml                         # Workspace root (v0.2.0+, Edition 2024, rust-version 1.89, unsafe_code = "forbid")
+    ├── .cargo/config.toml                 # Multi-threaded LLVM ld.lld link flag on Linux x86_64
+    ├── Cargo.toml                         # Workspace root (v0.2.0+, Edition 2024, rust-version 1.89, fat LTO + panic=abort)
     ├── Cargo.lock
     ├── assets/
     │   ├── fonts/
-    │   │   ├── FiraSans-Regular.ttf       # SIL OFL-1.1 (UI sans)
-    │   │   ├── FiraSans-SemiBold.ttf      # SIL OFL-1.1 (UI headings & keycap legends)
-    │   │   ├── DejaVuSansMono.ttf         # Bitstream Vera / Arev (hex, BCD, SHA-256, slots, shell commands)
+    │   │   ├── FiraSans-Regular.ttf       # SIL OFL-1.1 (English/UI Unicode-subsetted UI sans, ~59 KiB)
+    │   │   ├── FiraSans-SemiBold.ttf      # SIL OFL-1.1 (English/UI Unicode-subsetted headings & keycap legends, ~63 KiB)
+    │   │   ├── DejaVuSansMono.ttf         # Bitstream Vera / Arev (English/UI Unicode-subsetted monospace, ~152 KiB)
+    │   │   ├── subset-fonts.sh            # Reproducible pyftsubset script preserving --name-IDs='*' & kerning/ligatures
     │   │   └── LICENSES.txt               # Full SIL OFL-1.1 + Bitstream Vera/Arev notices (embedded via include_str!)
     │   └── c989m.desktop                  # XDG desktop launcher entry
     └── crates/
@@ -112,12 +114,12 @@ c989m-linux/
   - Every subsequent implementation, observer, and packaging wave (`Wave F1`, `Gate F1`, `Wave F2`, `Gate F2`, `Wave F3`) builds and tests **100% offline with `--locked`**.
 - Rust `1.89+` standard library `std::fs::File::try_lock` / `File::unlock` wrapped in RAII `HidLockGuard` for advisory cross-process locking.
 
-**`c989m-gui/Cargo.toml` (single native binary, zero GTK/Qt/WebKit):**
+**`c989m-gui/Cargo.toml` (single Wayland-native binary ~5.4 MiB stripped, zero GTK/Qt/WebKit):**
 - `c989m-core = { path = "../c989m-core" }`
-- `eframe = { version = "0.33", default-features = false, features = ["glow", "wayland", "x11"] }` + `egui = { version = "0.33", default-features = false }`
-- `png = "0.18"` (`v0.18.1`) — deterministic RGBA PNG encoder for `--screenshot-dir` visual verification frames.
+- `eframe = { version = "0.33", default-features = false, features = ["glow"] }` + `egui = { version = "0.33", default-features = false }`, with Cargo features `default = ["wayland"]`, `wayland = ["eframe/wayland"]`, and opt-in `x11 = ["eframe/x11"]`.
+- `png = { version = "0.18", optional = true }` (`v0.18.1`), gated behind opt-in `screenshot-driver = ["dep:png"]` (fused off in default release builds).
 - `rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }` — native D-Bus `xdg-desktop-portal` file/folder dialogs (`zero` GTK link dependency).
-- Built-in `egui::Context::copy_text(...)` for clipboard actions + compile-time `include_bytes!` / `include_str!` for embedded fonts (`Fira Sans` + `DejaVu Sans Mono`) and license texts (`LICENSE` + `rust/assets/fonts/LICENSES.txt`).
+- Built-in `egui::Context::copy_text(...)` for clipboard actions + compile-time `include_bytes!` / `include_str!` for English/UI-subsetted fonts (`Fira Sans` + `DejaVu Sans Mono`) and license texts (`LICENSE` + `rust/assets/fonts/LICENSES.txt`).
 
 **Python `c989m/` + `c989mctl` (100% Python 3.11+ stdlib, zero PyPI dependencies):**
 - `c989m/firmware.py` is implemented strictly with Python 3.11+ standard library modules: `struct` (PE32 `.rsrc` headers & LE halfwords), `zipfile` + `io.BytesIO` (in-memory `RT_RCDATA/4011` PKZIP extraction & CRC-32 verification), `hashlib.sha256` (64 KiB digest), `zlib.crc32`, `fcntl` (transaction-spanning `flock`), `signal` (`SIGINT`/`SIGTERM` deferral during ISP erase/program), and `tomllib`.
