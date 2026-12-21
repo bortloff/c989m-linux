@@ -2,7 +2,7 @@
 Type=Application
 Name=Cloud Nine C989M
 GenericName=Keyboard Configurator
-Comment=Configure keymaps, per-key RGB lighting, Smart Wheel, and profiles for the Cloud Nine C989M (ErgoFS) keyboard
+Comment=Configure keymaps, per-key RGB lighting, Smart Wheel, profiles, and firmware for the Cloud Nine C989M (ErgoFS) keyboard
 Exec=c989m-gui
 Icon=input-keyboard
 Terminal=false

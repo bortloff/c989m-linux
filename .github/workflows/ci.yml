@@ -1,0 +1,78 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    name: Python CLI & Packaging Tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check shell script syntax
+        run: |
+          bash -n \
+            packaging/install-user.sh \
+            packaging/PKGBUILD \
+            packaging/PKGBUILD-gui \
+            hypr/c989m-hook.sh \
+            rust/assets/fonts/subset-fonts.sh
+      - name: Run Python unit & parity suite
+        run: python3 -m unittest discover -s tests -v
+      - name: Run offline CLI smoke checks
+        run: |
+          ./c989mctl --version
+          ./c989mctl keys --kind both >/dev/null
+          ./c989mctl probe plan --group numpad >/dev/null
+          ./c989mctl profile validate examples/profile.toml
+
+  rust:
+    name: Rust Core & Wayland GUI
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux system headers & lld
+        working-directory: .
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libegl-dev \
+            libhidapi-dev \
+            libudev-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxkbcommon-dev \
+            libxrandr-dev \
+            lld \
+            pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Lint default Wayland build
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Lint all optional features (x11 + screenshot-driver)
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - name: Run Rust workspace test suite
+        run: |
+          cargo test --workspace --locked
+          cargo test --workspace --all-features --locked
+      - name: Build stripped release GUI binary
+        run: |
+          cargo build --release --locked -p c989m-gui
+          ./target/release/c989m-gui --version
+          ./target/release/c989m-gui --licenses >/dev/null

@@ -26,7 +26,7 @@ Native Linux configurator, CLI, SONiX `SN32F248B` firmware updater, kernel HID-B
    # Ubuntu / Debian
    sudo apt install libhidapi-dev libudev-dev libxkbcommon-dev libwayland-dev libegl-dev pkg-config lld xdg-desktop-portal
    ```
-2. **Build `c989m-gui` and try it risk-free in Demo Mode** (no `udev` rule or keyboard required):
+2. **Build `c989m-gui` (or grab the prebuilt `c989m-gui-v*-linux-x86_64.tar.gz` archive from [GitHub Releases](https://github.com/bortloff/c989m-linux/releases)) and try it risk-free in Demo Mode** (no `udev` rule or keyboard required):
    ```bash
    cd rust && cargo build --release --locked -p c989m-gui && cd ..
    ./rust/target/release/c989m-gui --demo
@@ -251,13 +251,19 @@ A drop-in Hyprland 0.57.2+ Lua module lives in [`hypr/c989m.lua`](hypr/c989m.lua
 
 ---
 
-## Safety & Known Limitations
+## Safety, Scope & Intentional Non-Goals
 
 ![Cloud Nine C989M Review & Apply Diff Modal](docs/screenshots/apply_modal.png)
 
-- **SPI flash endurance:** On firmware `1.82.0.0`, `04 f0` commits changes to onboard SPI flash. Manual edits, profile applies, and explicit Hyprland submap transitions are low-frequency and safe, and diff-only flashing skips unchanged tables. Do **not** drive high-FPS lighting animations or per-window-focus loops through `c989mctl`. *(A RAM-only live RGB opcode `04 f5` exists on sibling SONiX boards, but is untested on `1.82.0.0` and intentionally not exposed.)*
-- **`settings_0x16.bin` is read-only in v1:** The 64-byte system settings table is backed up, validated, and inspectable in hex, but writing unverified firmware flags (such as Fn momentary vs. toggle) is intentionally disabled in `c989m-gui` until confirmed on hardware.
-- **No host-intercepted macro daemon:** On Windows, ErgoFS "Launch App" and "Text" macros use `05 02 <id> 00` host triggers handled by a resident Windows utility rather than onboard storage. On Linux, bind `F13`–`F24` directly in Hyprland, Sway, GNOME, or KDE — or build a companion tool on top of the MIT-licensed `c989m-core` crate.
+`c989m-linux` is feature-complete at `v1.2.0` and intentionally scoped. Beyond hardware flash safety, the boundaries below reflect deliberate engineering decisions rather than unfinished work (everything is MIT-licensed if downstream forks want to explore them):
+
+- **Internal NOR flash endurance (`04 f0`):** On firmware `1.82.0.0`, `04 f0` erases and programs internal MCU NOR flash pages (`0x9080..0xA6BF`). Manual edits, profile applies, and explicit Hyprland submap transitions are low-frequency and safe, and diff-only flashing skips unchanged tables. Do **not** drive high-FPS lighting animations or per-window-focus loops through `c989mctl`. *(A RAM-only live RGB opcode `04 f5` exists on sibling SONiX boards, but is untested on `1.82.0.0` and intentionally not exposed.)*
+- **`settings_0x16.bin` (`0x16`/`0x17`) is intentionally read-only:** The 64-byte system settings table is backed up, structurally validated, preserved across firmware updates, and inspectable in hex, but mutating unverified firmware flags (such as `Fn` momentary vs. toggle) is deliberately excluded rather than risking undocumented NOR flash state.
+- **Onboard hardware macro table (`0x14`/`0x15`, `3,136 B` at `0x97C0..0xA3FF`) is intentionally unexposed:** Raw onboard keystroke sequence storage is skipped in both `c989mctl` and `c989m-gui` — mapping left-column keys to `F13`–`F24` and binding actions in your Wayland compositor or desktop environment is more flexible and avoids repeated flash writes.
+- **No resident host-macro daemon (`05 02 <id> 00` triggers):** On Windows, ErgoFS "Launch App" and "Text" macros rely on a background tray process intercepting vendor `05 02` reports rather than onboard storage. `c989m-linux` ships zero background daemons; bind `F13`–`F24` natively in Hyprland, Sway, GNOME, or KDE, or build a companion daemon on top of `c989m-core`.
+- **No custom firmware modification tools, vendor binary redistribution, or cloud auto-updater:** Firmware tooling strictly inspects, validates (`SR-7`–`SR-11`), and flashes user-supplied images (`.exe`, `.hex`, `.bin`). Custom firmware patching/modification tools, proprietary vendor firmware blobs, and background internet update checks are intentionally excluded.
+- **Opinionated Linux, Wayland-first & English/ASCII defaults:** Built specifically for Linux (`hidraw`, `udev`, `HID-BPF`; Windows and macOS ports/code-signing are out of scope). `c989m-gui` defaults to pure Wayland (`--features x11` is opt-in at compile time) and bundles English + UI-symbol subsetted fonts to keep the binary lean ([`rust/assets/fonts/subset-fonts.sh`](rust/assets/fonts/subset-fonts.sh) is included for downstream i18n rebuilds).
+- **Standalone CLI and GUI separation (no merged binary or extra desktop chrome):** `c989mctl` (zero-dependency Python 3.11+ stdlib for headless scripting) and `c989m-gui` (native Rust + `egui` desktop app) are kept completely independent by design, coordinating only via `flock` on `c989mctl.lock`. Shell tab-completion generators and custom icon themes are likewise omitted in favor of concise `--help` output and standard freedesktop `Icon=input-keyboard`.
 
 ---
 

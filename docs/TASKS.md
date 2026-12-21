@@ -32,7 +32,7 @@
 ### Global `v1.1` Execution Guardrails (Mandatory for Every Agent)
 
 1. **Zero Unauthorized Host or Hardware Touch:**
-   - **NEVER** read/write/modify `/home/sharivegas/.config/hypr/*`.
+   - **NEVER** read/write/modify `~/.config/hypr/*`.
    - **NEVER** open `/dev/hidraw*` inside unit/integration tests (`cargo test` and `python3 -m unittest` must run `100%` against `MockHidTransport` / `MockIspTransport` / `MemoryDevice` and in-memory synthetic PE32/ZIP/I32HEX fixtures).
    - **NEVER** send unprompted flash or ISP write commands (`04 11`–`04 27`, `04 f0`, `AA 42 89 5A...`, ISP `0x01`–`0x07`) to live hardware; Wave F3's live smoke gate is strictly **read-only** (`04 05` / `bcdDevice` / table reads).
 2. **100% Standalone Rust vs. Python Independence:**
@@ -63,7 +63,7 @@
 **Goal:** Lock Option B's audited pure-Rust firmware crates (`object`, `zip`, `ihex`, `sha2`) into `rust/Cargo.lock` once, update `udev/70-c989m.rules` for `0c45:7040` BootROM recovery, and land compiling frozen `v1.1` public contracts (including simplified `SlotInfo` without `VerificationStatus`) so all Wave F1 & F2 specialists run 100% offline with `--locked` and zero signature drift.
 
 - **Owns exclusively:** `rust/Cargo.toml`, `rust/Cargo.lock`, `rust/crates/c989m-core/Cargo.toml`, `udev/70-c989m.rules`, `rust/crates/c989m-core/src/{lib,firmware,protocol,keymap,probe,backup,diagnostics}.rs`, `rust/crates/c989m-gui/src/{state,worker}.rs`, plus minimal `VerificationStatus`/`ProbeGroup` compile-compatibility adjustments in `rust/crates/c989m-gui/src/views/probe.rs` and `rust/crates/c989m-gui/src/widgets/keyboard_canvas.rs`
-- **Forbidden:** `c989m/*.py`, `tests/*.py`, `README.md`, `PROTOCOL.md`, `docs/*`, `packaging/*`, `bpf/*`, `/home/sharivegas/.config/hypr/*`, any `/dev/hidraw*` access
+- **Forbidden:** `c989m/*.py`, `tests/*.py`, `README.md`, `PROTOCOL.md`, `docs/*`, `packaging/*`, `bpf/*`, `~/.config/hypr/*`, any `/dev/hidraw*` access
 - **Refs:** `PROTOCOL.md`, `docs/REQUIREMENTS.md §2–4, §7`, `docs/DESIGN.md §2–3`, `docs/IMPLEMENTATION.md §1.2, §2.1–2.4, §3.3`, `docs/RUST_BLUEPRINT.md §1–3, §6`
 - **Done Gate:**
   ```bash
@@ -86,7 +86,7 @@
 
 ### Specialist F1-A: Rust Firmware Container Loader, `04 05` Version Reader & `SN32F248B` ISP Engine
 - **Owns exclusively:** `rust/crates/c989m-core/src/firmware.rs`, `rust/crates/c989m-core/src/protocol.rs`
-- **Forbidden:** `Cargo.toml`, `Cargo.lock`, `lib.rs`, any other `.rs` file (`keymap.rs`, `layout.rs`, `probe.rs`, `backup.rs`, `diagnostics.rs`, `validation.rs`, `codec.rs`, `diff.rs`, `profile.rs`, `c989m-gui/*`), any Python/udev/packaging/doc files, `/home/sharivegas/.config/hypr/*`, any live `/dev/hidraw*` access in tests
+- **Forbidden:** `Cargo.toml`, `Cargo.lock`, `lib.rs`, any other `.rs` file (`keymap.rs`, `layout.rs`, `probe.rs`, `backup.rs`, `diagnostics.rs`, `validation.rs`, `codec.rs`, `diff.rs`, `profile.rs`, `c989m-gui/*`), any Python/udev/packaging/doc files, `~/.config/hypr/*`, any live `/dev/hidraw*` access in tests
 - **Refs:** `PROTOCOL.md`, `docs/REQUIREMENTS.md §1, §3 (FR-1, FR-10.1, FR-11), §4 (SR-1..SR-2, SR-5, SR-7..SR-11), §7.4–7.7`, `docs/DESIGN.md §2.1–2.4, §5`, `docs/IMPLEMENTATION.md §1.2, §2.1–2.2, §4`, `docs/RUST_BLUEPRINT.md §1–2, §4`
 - **Done Gate:**
   ```bash
@@ -108,7 +108,7 @@
 
 ### Specialist F1-B: Rust Clean Matrix, LED Hardware Tester, Atomic `fsync` Backup & `0c45:7040` Diagnostics
 - **Owns exclusively:** `rust/crates/c989m-core/src/keymap.rs`, `rust/crates/c989m-core/src/layout.rs`, `rust/crates/c989m-core/src/probe.rs`, `rust/crates/c989m-core/src/backup.rs`, `rust/crates/c989m-core/src/diagnostics.rs`
-- **Forbidden:** `Cargo.toml`, `Cargo.lock`, `lib.rs`, `firmware.rs`, `protocol.rs`, `validation.rs`, `codec.rs`, `diff.rs`, `profile.rs`, `c989m-gui/*`, any Python/udev/packaging/doc files, `/home/sharivegas/.config/hypr/*`, live `/dev/hidraw*` writes or `sudo` calls
+- **Forbidden:** `Cargo.toml`, `Cargo.lock`, `lib.rs`, `firmware.rs`, `protocol.rs`, `validation.rs`, `codec.rs`, `diff.rs`, `profile.rs`, `c989m-gui/*`, any Python/udev/packaging/doc files, `~/.config/hypr/*`, live `/dev/hidraw*` writes or `sudo` calls
 - **Refs:** `PROTOCOL.md`, `docs/REQUIREMENTS.md §1, §3 (FR-2.4, FR-7..FR-9, FR-11.3), §4 (SR-6, SR-9), §7.7`, `docs/DESIGN.md §2.1–2.2, §4`, `docs/IMPLEMENTATION.md §2.3–2.4, §4`, `docs/RUST_BLUEPRINT.md §1–2, §4`
 - **Done Gate:**
   ```bash
@@ -124,7 +124,7 @@
 
 ### Specialist F1-C: Standalone Python Stdlib Firmware Suite & Matrix Cleanup (`c989mctl`)
 - **Owns exclusively:** `c989m/firmware.py`, `c989m/protocol.py`, `c989m/keymap.py`, `c989m/probe.py`, `c989m/cli.py`, `tests/test_firmware.py`, `tests/test_keymap.py`, `tests/test_probe.py`, `tests/test_cli.py`
-- **Forbidden:** `rust/*`, `udev/*`, `bpf/*`, `packaging/*`, `docs/*`, `README.md`, `PROTOCOL.md`, external PyPI dependencies, subprocess calls to `c989m-gui`/`wine`/`7z`/`wrestool`, `/home/sharivegas/.config/hypr/*`, live `/dev/hidraw*` access in automated tests
+- **Forbidden:** `rust/*`, `udev/*`, `bpf/*`, `packaging/*`, `docs/*`, `README.md`, `PROTOCOL.md`, external PyPI dependencies, subprocess calls to `c989m-gui`/`wine`/`7z`/`wrestool`, `~/.config/hypr/*`, live `/dev/hidraw*` access in automated tests
 - **Refs:** `PROTOCOL.md`, `docs/REQUIREMENTS.md §1–2, §3 (FR-8, FR-11), §4 (SR-1..SR-11), §7.4–7.7`, `docs/DESIGN.md §2.2, §2.4, §3.5`, `docs/IMPLEMENTATION.md §1.1–1.2, §2.1–2.3, §3.1, §4`
 - **Done Gate:**
   ```bash
@@ -146,7 +146,7 @@
 
 - **Role:** Fresh read-only Observer auditing `c989m-core` and standalone Python `c989m/` parity before GUI integration begins.
 - **Owns exclusively:** *None (strictly read-only; edits zero files)*
-- **Forbidden:** Editing any file in the workspace, opening `/dev/hidraw*`, touching `/home/sharivegas/.config/hypr/*`
+- **Forbidden:** Editing any file in the workspace, opening `/dev/hidraw*`, touching `~/.config/hypr/*`
 - **Refs:** `PROTOCOL.md`, `docs/REQUIREMENTS.md §2–5, §7`, `docs/DESIGN.md §2`, `docs/IMPLEMENTATION.md §1–2, §3.1, §4`, `docs/RUST_BLUEPRINT.md §1–4, §6`
 - **Done Gate:**
   ```bash
@@ -164,7 +164,7 @@
 
 ### Specialist F2-A: GUI CLI (`--licenses`), App Shell Lock (`SR-11`), Worker & 9-Frame Screenshot Driver
 - **Owns exclusively:** `rust/crates/c989m-gui/src/main.rs`, `rust/crates/c989m-gui/src/app.rs`, `rust/crates/c989m-gui/src/state.rs`, `rust/crates/c989m-gui/src/worker.rs`
-- **Forbidden:** `Cargo.toml`, `Cargo.lock`, `c989m-core/*`, `theme.rs`, `widgets/*`, `views/*`, any Python/packaging/doc files, blocking I/O on the `egui` UI thread, `/home/sharivegas/.config/hypr/*`, live `/dev/hidraw*` access in tests
+- **Forbidden:** `Cargo.toml`, `Cargo.lock`, `c989m-core/*`, `theme.rs`, `widgets/*`, `views/*`, any Python/packaging/doc files, blocking I/O on the `egui` UI thread, `~/.config/hypr/*`, live `/dev/hidraw*` access in tests
 - **Refs:** `docs/REQUIREMENTS.md §3 (FR-1, FR-10.1, FR-11.5), §4 (SR-10, SR-11), §5 (NFR-2, NFR-3)`, `docs/DESIGN.md §1, §3.2–3.4, §5`, `docs/IMPLEMENTATION.md §3.2–3.4`, `docs/RUST_BLUEPRINT.md §1–3, §5`
 - **Done Gate:**
   ```bash
@@ -183,7 +183,7 @@
 
 ### Specialist F2-B: System Firmware Card, Non-Skippable Flash Modal, License Viewer & Setup Modal
 - **Owns exclusively:** `rust/crates/c989m-gui/src/views/mod.rs`, `rust/crates/c989m-gui/src/views/system.rs`, `rust/crates/c989m-gui/src/views/firmware_modal.rs`, `rust/crates/c989m-gui/src/views/setup_modal.rs`, `rust/crates/c989m-gui/src/views/probe.rs`
-- **Forbidden:** `Cargo.toml`, `Cargo.lock`, `c989m-core/*`, `main.rs`, `app.rs`, `state.rs`, `worker.rs`, `theme.rs`, `widgets/*`, `views/{profiles,layout,lighting,wheel,apply_modal}.rs`, direct HID calls, blocking `rfd` calls on UI thread, raw Unicode emoji chrome, `/home/sharivegas/.config/hypr/*`
+- **Forbidden:** `Cargo.toml`, `Cargo.lock`, `c989m-core/*`, `main.rs`, `app.rs`, `state.rs`, `worker.rs`, `theme.rs`, `widgets/*`, `views/{profiles,layout,lighting,wheel,apply_modal}.rs`, direct HID calls, blocking `rfd` calls on UI thread, raw Unicode emoji chrome, `~/.config/hypr/*`
 - **Refs:** `docs/REQUIREMENTS.md §3 (FR-8..FR-11), §4 (SR-6..SR-11), §5 (NFR-1)`, `docs/DESIGN.md §3.1–3.4, §5`, `docs/IMPLEMENTATION.md §2.4, §3.3–3.4`, `docs/RUST_BLUEPRINT.md §1–3, §5`
 - **Done Gate:**
   ```bash
@@ -208,7 +208,7 @@
 
 - **Role:** Fresh read-only Observer auditing `c989m-gui` code, inspecting all 9 rendered `1280×800` PNG frames via `read_file`, and executing the Post-Mortem Crate Dependency & `unsafe` Surface Audit.
 - **Owns exclusively:** *None (strictly read-only; writes temporary screenshots only to `<scratch>/screenshots-v1.1`)*
-- **Forbidden:** Editing any workspace file, opening `/dev/hidraw*`, touching `/home/sharivegas/.config/hypr/*`
+- **Forbidden:** Editing any workspace file, opening `/dev/hidraw*`, touching `~/.config/hypr/*`
 - **Refs:** `docs/REQUIREMENTS.md`, `docs/DESIGN.md §3–5`, `docs/IMPLEMENTATION.md §1.2, §3–4`, `docs/RUST_BLUEPRINT.md §1–6`
 - **Done Gate:**
   ```bash
@@ -229,7 +229,7 @@
 ## Wave F3 — Packaging, Docs, Release Build & Read-Only Live `04 05` Smoke Gate (`release-fw`)
 
 - **Owns exclusively:** `README.md`, `docs/screenshots/firmware_modal.png`, `bpf/0010-CloudNine__C989M.bpf.c` *(provenance header comment only)*, `packaging/install-user.sh`, `packaging/PKGBUILD`, `packaging/PKGBUILD-gui`, `docs/TASKS.md` *(plus any targeted polish fixes flagged by Gate F2)*
-- **Forbidden:** Any unprompted flash or ISP writes on `/dev/hidraw*` (`04 11`–`04 27`, `04 f0`, `AA 42 89 5A...`, ISP `0x01`–`0x07`), `/home/sharivegas/.config/hypr/*`, `sudo`/`pkexec` execution
+- **Forbidden:** Any unprompted flash or ISP writes on `/dev/hidraw*` (`04 11`–`04 27`, `04 f0`, `AA 42 89 5A...`, ISP `0x01`–`0x07`), `~/.config/hypr/*`, `sudo`/`pkexec` execution
 - **Refs:** `PROTOCOL.md`, `docs/REQUIREMENTS.md §1, §3 (FR-11), §4–7`, `docs/IMPLEMENTATION.md §2.3–2.4, §3.1–3.2, §4`, `docs/RUST_BLUEPRINT.md §6`
 - **Done Gate:**
   ```bash

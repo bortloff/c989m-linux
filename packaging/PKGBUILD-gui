@@ -11,7 +11,7 @@ pkgver=1.2.0
 pkgrel=1
 pkgdesc="Native Rust + egui desktop configurator and firmware updater for the Cloud Nine C989M (ErgoFS) keyboard"
 arch=('x86_64' 'aarch64')
-url="https://github.com/sharivegas/c989m-linux"
+url="https://github.com/bortloff/c989m-linux"
 license=('MIT' 'OFL-1.1' 'LicenseRef-Bitstream-Vera')
 depends=(
     'gcc-libs'

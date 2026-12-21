@@ -31,14 +31,16 @@ class TestPyprojectMetadata(unittest.TestCase):
         self.assertEqual(project["name"], "c989m-linux")
         self.assertEqual(project["version"], "1.2.0")
         self.assertIn("Cloud Nine C989M", project["description"])
+        self.assertIn("firmware updater", project["description"])
+        self.assertIn("Development Status :: 5 - Production/Stable", project["classifiers"])
         self.assertEqual(project["readme"], "README.md")
         self.assertEqual(project["license"], "MIT")
         self.assertEqual(project["requires-python"], ">=3.11")
         self.assertEqual(project["dependencies"], [])
         urls = project["urls"]
-        self.assertEqual(urls["Homepage"], "https://github.com/sharivegas/c989m-linux")
-        self.assertEqual(urls["Repository"], "https://github.com/sharivegas/c989m-linux")
-        self.assertEqual(urls["Issues"], "https://github.com/sharivegas/c989m-linux/issues")
+        self.assertEqual(urls["Homepage"], "https://github.com/bortloff/c989m-linux")
+        self.assertEqual(urls["Repository"], "https://github.com/bortloff/c989m-linux")
+        self.assertEqual(urls["Issues"], "https://github.com/bortloff/c989m-linux/issues")
 
     def test_console_script_entrypoint(self) -> None:
         scripts = self.data["project"]["scripts"]
@@ -80,7 +82,7 @@ class TestArchPkgbuild(unittest.TestCase):
             "pkgver=1.2.0",
             "pkgrel=1",
             "arch=('any')",
-            'url="https://github.com/sharivegas/c989m-linux"',
+            'url="https://github.com/bortloff/c989m-linux"',
             "license=('MIT' 'GPL-2.0-only')",
             "'python>=3.11'",
             "--exclude='rust/target'",
@@ -126,7 +128,7 @@ class TestArchPkgbuildGui(unittest.TestCase):
             "pkgname=c989m-gui",
             "pkgver=1.2.0",
             "pkgrel=1",
-            'url="https://github.com/sharivegas/c989m-linux"',
+            'url="https://github.com/bortloff/c989m-linux"',
             "license=('MIT' 'OFL-1.1' 'LicenseRef-Bitstream-Vera')",
             "'gcc-libs'",
             "'glibc'",
@@ -164,6 +166,7 @@ class TestArchPkgbuildGui(unittest.TestCase):
             "[Desktop Entry]",
             "Type=Application",
             "Exec=c989m-gui",
+            "firmware",
             "Categories=Settings;HardwareSettings;",
         ):
             self.assertIn(expected, text)

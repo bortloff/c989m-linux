@@ -1,0 +1,87 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+*"
+
+permissions:
+  contents: write
+
+jobs:
+  release-linux-x86_64:
+    name: Build & Publish Linux x86_64 GUI Tarball
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify tag matches Cargo.toml & pyproject.toml versions
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          python3 - "$TAG_VER" <<'PY'
+          import pathlib, sys, tomllib
+          tag_ver = sys.argv[1]
+          py_ver = tomllib.loads(pathlib.Path("pyproject.toml").read_text())["project"]["version"]
+          rs_ver = tomllib.loads(pathlib.Path("rust/Cargo.toml").read_text())["workspace"]["package"]["version"]
+          if tag_ver != py_ver or tag_ver != rs_ver:
+              raise SystemExit(f"Tag version {tag_ver!r} does not match pyproject.toml ({py_ver!r}) / rust/Cargo.toml ({rs_ver!r})")
+          print(f"Verified version match: {tag_ver}")
+          PY
+
+      - name: Run Python test suite
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Install Linux system headers & lld
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libegl-dev \
+            libhidapi-dev \
+            libudev-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            lld \
+            pkg-config
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Test & build stripped Wayland release binary
+        working-directory: rust
+        run: |
+          cargo test --workspace --locked
+          cargo build --release --locked -p c989m-gui
+          ./target/release/c989m-gui --version
+          ./target/release/c989m-gui --licenses >/dev/null
+
+      - name: Package release archive & SHA-256 checksum
+        run: |
+          STAGE="c989m-gui-${GITHUB_REF_NAME}-linux-x86_64"
+          ARCHIVE="${STAGE}.tar.gz"
+          mkdir -p "dist/${STAGE}"
+          install -m755 rust/target/release/c989m-gui "dist/${STAGE}/c989m-gui"
+          install -m644 rust/assets/c989m.desktop "dist/${STAGE}/c989m.desktop"
+          install -m644 udev/70-c989m.rules "dist/${STAGE}/70-c989m.rules"
+          install -m644 LICENSE "dist/${STAGE}/LICENSE"
+          install -m644 rust/assets/fonts/LICENSES.txt "dist/${STAGE}/FONT-LICENSES.txt"
+          install -m644 README.md "dist/${STAGE}/README.md"
+          tar -C dist -czf "dist/${ARCHIVE}" "${STAGE}"
+          (cd dist && sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256")
+          ls -lh "dist/${ARCHIVE}" "dist/${ARCHIVE}.sha256"
+
+      - name: Publish GitHub Release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ARCHIVE="c989m-gui-${GITHUB_REF_NAME}-linux-x86_64.tar.gz"
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" \
+              "dist/${ARCHIVE}" \
+              "dist/${ARCHIVE}.sha256" \
+              --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" \
+              "dist/${ARCHIVE}" \
+              "dist/${ARCHIVE}.sha256" \
+              --title "c989m-linux ${GITHUB_REF_NAME}" \
+              --generate-notes
+          fi

@@ -10,7 +10,7 @@ version = "1.2.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
-repository = "https://github.com/sharivegas/c989m-linux"
+repository = "https://github.com/bortloff/c989m-linux"
 authors = ["c989m-linux contributors"]
 
 [workspace.lints.rust]
