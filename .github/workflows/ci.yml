@@ -48,7 +48,6 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libegl-dev \
-            libhidapi-dev \
             libudev-dev \
             libwayland-dev \
             libx11-dev \

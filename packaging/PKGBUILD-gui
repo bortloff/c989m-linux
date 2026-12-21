@@ -16,9 +16,9 @@ license=('MIT' 'OFL-1.1' 'LicenseRef-Bitstream-Vera')
 depends=(
     'gcc-libs'
     'glibc'
-    'hidapi'
     'libglvnd'
     'libxkbcommon'
+    'systemd-libs'
     'wayland'
 )
 makedepends=(

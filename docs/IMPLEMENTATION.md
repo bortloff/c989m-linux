@@ -6,7 +6,7 @@
 - **Target Toolchains:**
   - **Rust:** `1.89+` (verified local: `rustc 1.100.1`, `cargo 1.100.1`, Edition `2024`, `#![forbid(unsafe_code)]`)
   - **Python:** `3.11+` (`100%` standard library — zero external PyPI packages)
-- **Host Native Libraries (Arch/CachyOS):** `hidapi-hidraw` (`0.15.0`), `libudev` (`262`), `wayland-client` (`1.26.0`), `xkbcommon` (`1.13.3`)
+- **Host Native Libraries:** `libudev` (`systemd-libs`), `wayland-client`, `xkbcommon`, `libGL`/`libEGL` (`hidapi`'s `linux/hid.c` `hidraw` backend is statically compiled via `linux-static-hidraw` so builds and prebuilt binaries do not depend on distro `libhidapi >= 0.15.0`)
 
 ---
 
@@ -100,7 +100,7 @@ c989m-linux/
 ### 1.2 Crate & Python Dependency Matrix (Option B Audited Pure-Rust Crates — Zero Hand-Rolled Crypto or Container Parsers)
 
 **`c989m-core/Cargo.toml` (lean, zero UI deps, `#![forbid(unsafe_code)]`, zero OpenSSL, zero C container dependencies):**
-- `hidapi = { version = "2.6", default-features = false, features = ["linux-shared-hidraw"] }` under `[target.'cfg(target_os = "linux")'.dependencies]` (`hidapi = "2.6"` on non-Linux targets) — binds system `hidapi-hidraw` directly to `/dev/hidraw*` `uaccess` nodes without `libusb` kernel-driver detach conflicts.
+- `hidapi = { version = "2.6", default-features = false, features = ["linux-static-hidraw"] }` under `[target.'cfg(target_os = "linux")'.dependencies]` (`hidapi = "2.6"` on non-Linux targets) — statically compiles `hidapi 2.6.7`'s vendored `0.15.0` `linux/hid.c` (`hidraw` + `libudev`) so Ubuntu 24.04 / Debian distros shipping `libhidapi < 0.15.0` (which lack `hid_send_output_report`) link and run cleanly without `libusb` kernel-driver detach conflicts.
 - `serde = { version = "1", features = ["derive"] }`, `serde_json = "1"`, `toml = "0.8"` — 100% `c989mctl`-compatible TOML/JSON profile parsing & serialization.
 - `thiserror = "2"` — structured error enums (`ProtocolError`, `FirmwareError`, `ValidationError`, `CodecError`, `ProfileError`, `BackupError`, `ProbeError`, `CoreError`).
 - `directories = "6"` — XDG config/cache/state directory resolution.

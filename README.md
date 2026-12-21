@@ -18,13 +18,13 @@ Native Linux configurator, CLI, SONiX `SN32F248B` firmware updater, kernel HID-B
 1. **Install build dependencies** (requires **Rust 1.89+** / Edition 2024 — use [`rustup`](https://rustup.rs/) on Ubuntu/Debian where distro `rustc` is older; tiling WMs like Hyprland/Sway also need `xdg-desktop-portal` plus a backend such as `xdg-desktop-portal-gtk` or `xdg-desktop-portal-hyprland` for native Save/Open dialogs):
    ```bash
    # Arch / CachyOS
-   sudo pacman -S --needed hidapi libxkbcommon wayland pkgconf libglvnd lld xdg-desktop-portal
+   sudo pacman -S --needed systemd-libs libxkbcommon wayland pkgconf libglvnd lld xdg-desktop-portal
 
    # Fedora
-   sudo dnf install hidapi-devel libxkbcommon-devel wayland-devel pkg-config libglvnd-devel lld xdg-desktop-portal
+   sudo dnf install systemd-devel libxkbcommon-devel wayland-devel pkg-config libglvnd-devel lld xdg-desktop-portal
 
    # Ubuntu / Debian
-   sudo apt install libhidapi-dev libudev-dev libxkbcommon-dev libwayland-dev libegl-dev pkg-config lld xdg-desktop-portal
+   sudo apt install libudev-dev libxkbcommon-dev libwayland-dev libegl-dev pkg-config lld xdg-desktop-portal
    ```
 2. **Build `c989m-gui` (or grab the prebuilt `c989m-gui-v*-linux-x86_64.tar.gz` archive from [GitHub Releases](https://github.com/bortloff/c989m-linux/releases)) and try it risk-free in Demo Mode** (no `udev` rule or keyboard required):
    ```bash
@@ -192,7 +192,7 @@ Replug the keyboard (or trigger `udev`) and confirm in `c989m-gui`'s **Setup Che
 
 ### 3. Build & Run `c989m-gui`
 
-Requires **Rust `1.89+`** (Edition 2024 — install via [`rustup`](https://rustup.rs/) if your distro ships an older `rustc`), system `hidapi` (`hidapi-hidraw`), `libxkbcommon`, `wayland`, and OpenGL/EGL development headers (see [Quick Start](#quick-start-safe-first-run) for `pacman` / `dnf` / `apt` one-liners), plus `xdg-desktop-portal` + a desktop backend (`xdg-desktop-portal-gtk` or `xdg-desktop-portal-hyprland`) for native Save/Open dialogs on tiling window managers:
+Requires **Rust `1.89+`** (Edition 2024 — install via [`rustup`](https://rustup.rs/) if your distro ships an older `rustc`), `libudev` (`systemd-libs` / `libudev-dev` / `systemd-devel`), `libxkbcommon`, `wayland`, and OpenGL/EGL development headers (see [Quick Start](#quick-start-safe-first-run) for `pacman` / `dnf` / `apt` one-liners), plus `xdg-desktop-portal` + a desktop backend (`xdg-desktop-portal-gtk` or `xdg-desktop-portal-hyprland`) for native Save/Open dialogs on tiling window managers:
 
 ```bash
 cd rust
