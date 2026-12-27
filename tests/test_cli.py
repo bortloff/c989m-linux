@@ -425,7 +425,7 @@ bindings = { CAPSLOCK = "esc", M1 = "f13" }
         with self.assertRaises(SystemExit) as cm, contextlib.redirect_stdout(ver_buf):
             main(["--version"])
         self.assertEqual(cm.exception.code, 0)
-        self.assertEqual(ver_buf.getvalue().strip(), "c989mctl 1.2.0")
+        self.assertEqual(ver_buf.getvalue().strip(), "c989mctl 1.2.1")
 
         err_buf = io.StringIO()
         with mock.patch("c989m.cli.run_cli", side_effect=PermissionError("denied")), \

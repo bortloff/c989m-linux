@@ -859,25 +859,42 @@ impl<T: DeviceTransport> SonixDevice<T> {
             DEVICE_INFO_CHUNKS,
         ]))?;
 
-        let chunk0 = self.transport.get_feature()?;
-        if chunk0[0] == 0x04
-            && chunk0[1] == OP_READ_DEVICE_INFO
-            && chunk0[3] == 0xFF
-            && chunk0[4..PACKET_SIZE].iter().all(|&b| b == 0)
+        let expected_ack = cmd_packet(&[
+            0x04,
+            OP_READ_DEVICE_INFO,
+            0x00,
+            0x01,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            DEVICE_INFO_CHUNKS,
+        ]);
+        let first = self.transport.get_feature()?;
+        if first[0] == 0x04
+            && first[1] == OP_READ_DEVICE_INFO
+            && first[3] == 0xFF
+            && first[4..PACKET_SIZE].iter().all(|&b| b == 0)
         {
             return Err(ProtocolError::InvalidDeviceInfo(format!(
                 "04 05 NACK: {:02x?}",
-                reply_prefix(&chunk0)
+                reply_prefix(&first)
             )));
         }
+        // Cold-boot v1.82.0.0 quirk: before the first completed 04 02 verify after power-on,
+        // the MCU emits an explicit 64-byte 04 05 00 01 ... 02 ACK packet ahead of chunk 0.
+        let chunk0 = if first == expected_ack {
+            self.transport.get_feature()?
+        } else {
+            first
+        };
         let chunk1 = self.transport.get_feature()?;
 
         let mut data = [0u8; PACKET_SIZE * 2];
         data[..PACKET_SIZE].copy_from_slice(&chunk0);
         data[PACKET_SIZE..].copy_from_slice(&chunk1);
 
-        self.transport.send_feature(&cmd_packet(&[0x04, 0x02]))?;
-        let verify = self.transport.get_feature()?;
+        let verify = self.send_and_read_verify()?;
         if verify[0..4] != [0x04, 0x02, 0x00, 0x01] {
             return Err(ProtocolError::InvalidDeviceInfo(format!(
                 "04 02 verify failed after 04 05: {:02x?}",
@@ -932,6 +949,23 @@ impl<T: DeviceTransport> SonixDevice<T> {
         Ok(())
     }
 
+    fn send_and_read_verify(&mut self) -> Result<[u8; PACKET_SIZE], ProtocolError> {
+        const VERIFY_ECHO_MAX_RETRIES: usize = 2;
+        const VERIFY_ECHO_RETRY_DELAY: Duration = Duration::from_millis(25);
+
+        let verify_cmd = cmd_packet(&[0x04, 0x02]);
+        self.transport.send_feature(&verify_cmd)?;
+        let mut verify = self.transport.get_feature()?;
+        for _ in 0..VERIFY_ECHO_MAX_RETRIES {
+            if verify != verify_cmd {
+                break;
+            }
+            std::thread::sleep(VERIFY_ECHO_RETRY_DELAY);
+            verify = self.transport.get_feature()?;
+        }
+        Ok(verify)
+    }
+
     fn open_session(&mut self) -> Result<(), ProtocolError> {
         let open_pkt = cmd_packet(&[0x04, 0x18]);
         self.transport.send_feature(&open_pkt)?;
@@ -968,6 +1002,17 @@ impl<T: DeviceTransport> SonixDevice<T> {
             spec.chunks,
         ]))?;
 
+        let expected_ack = cmd_packet(&[
+            0x04,
+            spec.read_op,
+            0x00,
+            0x01,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            spec.chunks,
+        ]);
         let first = self.transport.get_feature()?;
         if first[0] == 0x04
             && first[1] == spec.read_op
@@ -980,18 +1025,24 @@ impl<T: DeviceTransport> SonixDevice<T> {
             });
         }
 
+        // Cold-boot v1.82.0.0 quirk: before the first completed 04 02 verify after power-on,
+        // the MCU emits an explicit 64-byte 04 <op> 00 01 ... <chunks> ACK packet ahead of chunk 0.
         let mut data = Vec::with_capacity(spec.size());
-        data.extend_from_slice(&first);
-        on_progress(1, chunks);
+        let start_idx = if first == expected_ack {
+            0
+        } else {
+            data.extend_from_slice(&first);
+            on_progress(1, chunks);
+            1
+        };
 
-        for idx in 1..chunks {
+        for idx in start_idx..chunks {
             let chunk = self.transport.get_feature()?;
             data.extend_from_slice(&chunk);
             on_progress(idx + 1, chunks);
         }
 
-        self.transport.send_feature(&cmd_packet(&[0x04, 0x02]))?;
-        let verify = self.transport.get_feature()?;
+        let verify = self.send_and_read_verify()?;
         if verify[0..4] != [0x04, 0x02, 0x00, 0x01] {
             return Err(ProtocolError::VerifyCommandFailed {
                 table,
@@ -1051,8 +1102,7 @@ impl<T: DeviceTransport> SonixDevice<T> {
         }
 
         // Gate 4: verify 16-bit LE byte-sum BEFORE sending 04 f0 commit.
-        self.transport.send_feature(&cmd_packet(&[0x04, 0x02]))?;
-        let verify = self.transport.get_feature()?;
+        let verify = self.send_and_read_verify()?;
         if verify[0..4] != [0x04, 0x02, 0x00, 0x01] {
             return Err(ProtocolError::VerifyCommandFailed {
                 table,
@@ -1643,6 +1693,9 @@ enum MockSessionState {
 pub struct MockHidTransport {
     tables: DeviceTables,
     stale_session: bool,
+    cold_boot_ack: bool,
+    verify_echo_delays: usize,
+    pending_verify_echoes: usize,
     corrupt_checksum: bool,
     read_nack: bool,
     corrupt_readback: bool,
@@ -1668,6 +1721,9 @@ impl MockHidTransport {
         Self {
             tables: initial,
             stale_session: false,
+            cold_boot_ack: false,
+            verify_echo_delays: 0,
+            pending_verify_echoes: 0,
             corrupt_checksum: false,
             read_nack: false,
             corrupt_readback: false,
@@ -1724,6 +1780,21 @@ impl MockHidTransport {
     /// Configure whether the next `04 18` session open returns a stale `ff` reply first.
     pub const fn with_stale_session(mut self, stale: bool) -> Self {
         self.stale_session = stale;
+        self
+    }
+
+    /// Simulate the `v1.82.0.0` cold-boot read quirk: emit an explicit 64-byte
+    /// `04 <op> 00 01 00 00 00 00 <chunks> 00...` ACK packet before chunk `0` until the
+    /// first `04 02` verify completes cleanly.
+    pub const fn with_cold_boot_ack(mut self, enabled: bool) -> Self {
+        self.cold_boot_ack = enabled;
+        self
+    }
+
+    /// Inject `count` transient unprocessed `04 02 00 00...` command echoes on `GET_REPORT`
+    /// before returning the real `04 02 00 01 <sum>` verification reply.
+    pub const fn with_verify_echo_delays(mut self, count: usize) -> Self {
+        self.verify_echo_delays = count;
         self
     }
 
@@ -1799,6 +1870,8 @@ impl MockHidTransport {
                     running_sum
                 };
                 let [lo, hi] = sum.to_le_bytes();
+                self.cold_boot_ack = false;
+                self.pending_verify_echoes = self.verify_echo_delays;
                 self.state = MockSessionState::Idle;
                 self.pending_reply = Some(cmd_packet(&[0x04, 0x02, 0x00, 0x01, lo, hi]));
             }
@@ -1812,6 +1885,8 @@ impl MockHidTransport {
                     running_sum
                 };
                 let [lo, hi] = sum.to_le_bytes();
+                self.cold_boot_ack = false;
+                self.pending_verify_echoes = self.verify_echo_delays;
                 self.state = MockSessionState::Idle;
                 self.pending_reply = Some(cmd_packet(&[0x04, 0x02, 0x00, 0x01, lo, hi]));
             }
@@ -1827,6 +1902,8 @@ impl MockHidTransport {
                     raw_sum
                 };
                 let [lo, hi] = sum.to_le_bytes();
+                self.cold_boot_ack = false;
+                self.pending_verify_echoes = self.verify_echo_delays;
                 self.state = MockSessionState::WriteVerified { table };
                 self.pending_reply = Some(cmd_packet(&[0x04, 0x02, 0x00, 0x01, lo, hi]));
             }
@@ -1878,7 +1955,9 @@ impl MockHidTransport {
                     next_chunk: 0,
                     running_sum: 0,
                 };
-                self.pending_reply = None;
+                self.pending_reply = self.cold_boot_ack.then(|| {
+                    cmd_packet(&[0x04, op, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, req_chunks])
+                });
             }
             return;
         }
@@ -1894,7 +1973,9 @@ impl MockHidTransport {
                     total_chunks: usize::from(req_chunks),
                     running_sum: 0,
                 };
-                self.pending_reply = None;
+                self.pending_reply = self.cold_boot_ack.then(|| {
+                    cmd_packet(&[0x04, op, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, req_chunks])
+                });
             }
         } else if let Some(table) = TableId::from_write_op(op) {
             if req_chunks != table.spec().chunks || self.write_select_nack {
@@ -1958,6 +2039,10 @@ impl DeviceTransport for MockHidTransport {
     fn get_feature(&mut self) -> Result<[u8; PACKET_SIZE], ProtocolError> {
         if self.mode == DeviceMode::BootRomRecovery {
             return Err(ProtocolError::BootRomModeUnsupported);
+        }
+        if self.pending_verify_echoes > 0 {
+            self.pending_verify_echoes -= 1;
+            return Ok(cmd_packet(&[0x04, 0x02, 0x00, 0x00]));
         }
         if let Some(pkt) = self.pending_reply.take() {
             return Ok(pkt);
@@ -2796,5 +2881,49 @@ mod tests {
         let after = HidLockGuard::acquire(&lock_path, Duration::from_millis(200)).unwrap();
         drop(after);
         let _ = std::fs::remove_file(&lock_path);
+    }
+
+    #[test]
+    fn cold_boot_leading_ack_and_verify_echo_retry_succeed_on_04_05_and_tables() {
+        let baseline = DeviceTables::demo_baseline();
+
+        // 1) Cold-boot leading ACK on `04 05` (`read_device_info`) followed by warm `read_all`.
+        let mut dev_info_first = SonixDevice::new(
+            MockHidTransport::new(baseline.clone())
+                .with_cold_boot_ack(true)
+                .with_verify_echo_delays(2),
+        );
+        let info = dev_info_first.read_device_info().unwrap();
+        assert_eq!(info.bcd_version, BcdVersion::V1_82);
+        assert!(!dev_info_first.transport().cold_boot_ack);
+        let snap = dev_info_first.read_all().unwrap();
+        assert_eq!(snap, baseline);
+
+        // 2) Cold-boot leading ACK directly on `04 10` (`read_table(Top)`) with progress callbacks.
+        let mut dev_table_first = SonixDevice::new(
+            MockHidTransport::new(baseline.clone())
+                .with_cold_boot_ack(true)
+                .with_verify_echo_delays(1),
+        );
+        let mut steps = Vec::new();
+        let top = dev_table_first
+            .read_table_with_progress(TableId::Top, &mut |done, total| steps.push((done, total)))
+            .unwrap();
+        assert_eq!(top.as_slice(), baseline.top());
+        assert_eq!(steps.len(), 10);
+        assert_eq!(steps.first().copied(), Some((1, 10)));
+        assert_eq!(steps.last().copied(), Some((10, 10)));
+        assert!(!dev_table_first.transport().cold_boot_ack);
+
+        // 3) 3+ consecutive unprocessed `04 02 00 00...` echoes exhaust retries and fail cleanly.
+        let mut dev_stuck_echo =
+            SonixDevice::new(MockHidTransport::new(baseline).with_verify_echo_delays(3));
+        assert!(matches!(
+            dev_stuck_echo.read_table(TableId::Wheel),
+            Err(ProtocolError::VerifyCommandFailed {
+                table: TableId::Wheel,
+                reply: [0x04, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+            })
+        ));
     }
 }

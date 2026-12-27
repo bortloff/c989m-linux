@@ -15,15 +15,18 @@ import unittest
 from unittest import mock
 
 from c989m.protocol import (
+    DEVICE_INFO_CHUNKS,
     HIDIOCGFEATURE_65,
     HIDIOCSFEATURE_65,
     HidrawDevice,
     MemoryDevice,
+    OP_READ_DEVICE_INFO,
     TABLES,
     VID_PID,
     _is_valid_if00_rdesc,
     atomic_write_bytes,
     atomic_write_text,
+    build_device_info_block,
     checksum16,
     default_lock_path,
     find_hidraw_if0,
@@ -380,6 +383,66 @@ class TestWriteValidationAndNack(unittest.TestCase):
                     dev.write_table(0x25, wheel_bytes)
                 self.assertIn("checksum mismatch", str(ctx.exception))
             self.assertFalse(any(p[:2] == b"\x04\xf0" for p in fake_bad.sent))
+
+    def test_cold_boot_leading_ack_and_verify_echo_retry_on_tables_and_04_05(self) -> None:
+        top_bytes = (BACKUPS_DIR / TABLES["top"].filename).read_bytes()
+        top_chunks = [top_bytes[i * 64 : (i + 1) * 64] for i in range(10)]
+        top_verify = bytearray(_pkt(0x04, 0x02, 0x00, 0x01))
+        struct.pack_into("<H", top_verify, 4, checksum16(top_bytes))
+
+        info_bytes = build_device_info_block(0x0182)
+        info_chunks = [info_bytes[:64], info_bytes[64:128]]
+        info_verify = bytearray(_pkt(0x04, 0x02, 0x00, 0x01))
+        struct.pack_into("<H", info_verify, 4, checksum16(info_bytes))
+
+        dev = HidrawDevice(fd=99, path="")
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_env = {"C989M_LOCK_FILE": str(pathlib.Path(tmp) / "test.lock"), "C989M_LOCK_HELD": ""}
+
+            # 1) Cold-boot 04 05 with leading ACK + 2 transient 04 02 00 00 echoes -> succeeds directly via 04 05
+            fake_cold_info = _FakeSonixIoctl([
+                _pkt(0x04, 0x18, 0x00, 0x01),
+                _pkt(0x04, OP_READ_DEVICE_INFO, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, DEVICE_INFO_CHUNKS),
+                *info_chunks,
+                _pkt(0x04, 0x02, 0x00, 0x00),
+                _pkt(0x04, 0x02, 0x00, 0x00),
+                bytes(info_verify),
+            ])
+            with mock.patch.dict(os.environ, lock_env, clear=False), \
+                 mock.patch("c989m.protocol.fcntl.ioctl", side_effect=fake_cold_info), \
+                 mock.patch("c989m.protocol.time.sleep"):
+                report = dev.read_device_info()
+            self.assertEqual(report.bcd_version, 0x0182)
+            self.assertEqual(report.source, "04 05")
+
+            # 2) Cold-boot 04 10 (10 chunks) with leading ACK + 1 transient 04 02 00 00 echo -> reads all 10 real chunks
+            fake_cold_top = _FakeSonixIoctl([
+                _pkt(0x04, 0x18, 0x00, 0x01),
+                _pkt(0x04, 0x10, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 10),
+                *top_chunks,
+                _pkt(0x04, 0x02, 0x00, 0x00),
+                bytes(top_verify),
+            ])
+            with mock.patch.dict(os.environ, lock_env, clear=False), \
+                 mock.patch("c989m.protocol.fcntl.ioctl", side_effect=fake_cold_top), \
+                 mock.patch("c989m.protocol.time.sleep"):
+                got_top = dev.read_table(0x10)
+            self.assertEqual(bytes(got_top), top_bytes)
+
+            # 3) 3+ consecutive 04 02 00 00 echoes exhaust retries and raise RuntimeError
+            fake_stuck = _FakeSonixIoctl([
+                _pkt(0x04, 0x18, 0x00, 0x01),
+                *info_chunks,
+                _pkt(0x04, 0x02, 0x00, 0x00),
+                _pkt(0x04, 0x02, 0x00, 0x00),
+                _pkt(0x04, 0x02, 0x00, 0x00),
+            ])
+            with mock.patch.dict(os.environ, lock_env, clear=False), \
+                 mock.patch("c989m.protocol.fcntl.ioctl", side_effect=fake_stuck), \
+                 mock.patch("c989m.protocol.time.sleep"):
+                with self.assertRaises(RuntimeError) as ctx:
+                    dev.read_device_info()
+                self.assertIn("04 02", str(ctx.exception))
 
 
 if __name__ == "__main__":

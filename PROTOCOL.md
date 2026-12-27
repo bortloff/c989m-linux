@@ -49,7 +49,7 @@ Linux `hidraw` `HIDIOCSFEATURE`/`HIDIOCGFEATURE` requires a leading `0x00` Repor
    - If the board replies `04 18 00 ff`, a previous session was left open and is now reset; send `04 18` once more to get `04 18 00 01`.
 2. **Select table:** Send `04 <op> 00 00 00 00 00 00 <chunks> 00...`.
    - **Writes (odd opcodes):** Read ACK `04 <op> 00 01...`, then send `<chunks>` × 64-byte `SET_REPORT` packets.
-   - **Reads (even opcodes):** No echo header; the first `GET_REPORT` immediately returns chunk `0`, followed by `<chunks> - 1` more `GET_REPORT`s.
+   - **Reads (even opcodes, plus `0x05` Device Info):** Normally no echo header — the first `GET_REPORT` immediately returns chunk `0`, followed by `<chunks> - 1` more `GET_REPORT`s. **Cold-Boot ACK Quirk (`v1.82.0.0`):** On the first read after keyboard power-on (until a `04 02` verify completes cleanly), the MCU emits an explicit 64-byte ACK packet (`04 <op> 00 01 00 00 00 00 <chunks> 00...`) before chunk `0`, requiring `<chunks>` subsequent `GET_REPORT`s instead of `<chunks> - 1`. Clients must check whether the first `GET_REPORT` equals that exact 64-byte ACK packet and, if so, discard it and read `<chunks>` data packets.
 3. **Verify / Close (`04 02`):** Send `04 02 00...` → read `04 02 00 01 <sum_lo> <sum_hi>...`.
    - `<sum>` is the 16-bit little-endian byte sum (`sum(payload) & 0xFFFF`) of all `<chunks> * 64` payload bytes.
    - For reads, `04 02` both verifies data integrity and cleanly closes the session.

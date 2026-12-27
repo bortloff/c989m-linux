@@ -29,7 +29,7 @@ class TestPyprojectMetadata(unittest.TestCase):
     def test_pep621_project_fields(self) -> None:
         project = self.data["project"]
         self.assertEqual(project["name"], "c989m-linux")
-        self.assertEqual(project["version"], "1.2.0")
+        self.assertEqual(project["version"], "1.2.1")
         self.assertIn("Cloud Nine C989M", project["description"])
         self.assertIn("firmware updater", project["description"])
         self.assertIn("Development Status :: 5 - Production/Stable", project["classifiers"])
@@ -79,7 +79,7 @@ class TestArchPkgbuild(unittest.TestCase):
         text = PKGBUILD_PATH.read_text(encoding="utf-8")
         for expected in (
             "pkgname=c989m-linux",
-            "pkgver=1.2.0",
+            "pkgver=1.2.1",
             "pkgrel=1",
             "arch=('any')",
             'url="https://github.com/bortloff/c989m-linux"',
@@ -126,7 +126,7 @@ class TestArchPkgbuildGui(unittest.TestCase):
         text = PKGBUILD_GUI_PATH.read_text(encoding="utf-8")
         for expected in (
             "pkgname=c989m-gui",
-            "pkgver=1.2.0",
+            "pkgver=1.2.1",
             "pkgrel=1",
             'url="https://github.com/bortloff/c989m-linux"',
             "license=('MIT' 'OFL-1.1' 'LicenseRef-Bitstream-Vera')",

@@ -482,6 +482,10 @@ def _get_feature(fd: int) -> bytes:
     return bytes(buf[1:])
 
 
+VERIFY_ECHO_MAX_RETRIES = 2
+VERIFY_ECHO_RETRY_DELAY_S = 0.025
+
+
 def _open_session(fd: int) -> None:
     _set_feature(fd, _pkt(0x04, 0x18))
     r = _get_feature(fd)
@@ -490,6 +494,50 @@ def _open_session(fd: int) -> None:
         r = _get_feature(fd)
     if r[:4] != b"\x04\x18\x00\x01":
         raise RuntimeError(f"Session open (04 18) failed: {r[:8].hex()}")
+
+
+def _read_op_chunks(fd: int, read_op: int, chunks: int) -> bytearray:
+    """Select ``04 <read_op>`` and read ``chunks`` 64-byte payload packets.
+
+    Handles the ``v1.82.0.0`` cold-boot quirk where the first read after power-on
+    (before any ``04 02`` verify completes) emits an explicit 64-byte ACK packet
+    (``04 <op> 00 01 00 00 00 00 <chunks> 00...``) ahead of chunk 0.
+    """
+    _set_feature(fd, _pkt(0x04, read_op, 0, 0, 0, 0, 0, 0, chunks))
+    expected_ack = _pkt(0x04, read_op, 0, 1, 0, 0, 0, 0, chunks)
+    first = _get_feature(fd)
+    if (
+        first[:2] == bytes([0x04, read_op])
+        and first[3] == 0xFF
+        and all(b == 0 for b in first[4:64])
+    ):
+        raise RuntimeError(f"Read 04 {read_op:02x} NACK: {first[:8].hex()}")
+
+    if first == expected_ack:
+        data = bytearray()
+        remaining = chunks
+    else:
+        data = bytearray(first)
+        remaining = chunks - 1
+
+    for _ in range(remaining):
+        data.extend(_get_feature(fd))
+    return data
+
+
+def _send_and_read_verify(fd: int) -> bytes:
+    """Send ``04 02`` and poll ``GET_REPORT``, retrying up to 2 times if the MCU
+    briefly echoes the unprocessed ``04 02 00 00...`` command buffer.
+    """
+    verify_cmd = _pkt(0x04, 0x02)
+    _set_feature(fd, verify_cmd)
+    reply = _get_feature(fd)
+    for _ in range(VERIFY_ECHO_MAX_RETRIES):
+        if reply != verify_cmd:
+            break
+        time.sleep(VERIFY_ECHO_RETRY_DELAY_S)
+        reply = _get_feature(fd)
+    return reply
 
 
 class C989MDevice(Protocol):
@@ -534,21 +582,8 @@ class HidrawDevice:
         chunks = TABLE_CHUNKS[read_op]
         with hid_lock():
             _open_session(self.fd)
-            _set_feature(self.fd, _pkt(0x04, read_op, 0, 0, 0, 0, 0, 0, chunks))
-            first = _get_feature(self.fd)
-            if (
-                first[:2] == bytes([0x04, read_op])
-                and first[3] == 0xFF
-                and all(b == 0 for b in first[4:64])
-            ):
-                raise RuntimeError(f"Read 04 {read_op:02x} NACK: {first[:8].hex()}")
-
-            data = bytearray(first)
-            for _ in range(chunks - 1):
-                data.extend(_get_feature(self.fd))
-
-            _set_feature(self.fd, _pkt(0x04, 0x02))
-            r = _get_feature(self.fd)
+            data = _read_op_chunks(self.fd, read_op, chunks)
+            r = _send_and_read_verify(self.fd)
             if r[:4] != b"\x04\x02\x00\x01":
                 raise RuntimeError(f"Read verify (04 02) failed: {r[:8].hex()}")
             got = struct.unpack_from("<H", r, 4)[0]
@@ -569,22 +604,8 @@ class HidrawDevice:
         try:
             with hid_lock():
                 _open_session(self.fd)
-                _set_feature(
-                    self.fd,
-                    _pkt(0x04, OP_READ_DEVICE_INFO, 0, 0, 0, 0, 0, 0, DEVICE_INFO_CHUNKS),
-                )
-                first = _get_feature(self.fd)
-                if (
-                    first[:2] == bytes([0x04, OP_READ_DEVICE_INFO])
-                    and first[3] == 0xFF
-                    and all(b == 0 for b in first[4:64])
-                ):
-                    raise RuntimeError(f"Read 04 05 NACK: {first[:8].hex()}")
-                data = bytearray(first)
-                for _ in range(DEVICE_INFO_CHUNKS - 1):
-                    data.extend(_get_feature(self.fd))
-                _set_feature(self.fd, _pkt(0x04, 0x02))
-                r = _get_feature(self.fd)
+                data = _read_op_chunks(self.fd, OP_READ_DEVICE_INFO, DEVICE_INFO_CHUNKS)
+                r = _send_and_read_verify(self.fd)
                 if r[:4] != b"\x04\x02\x00\x01":
                     raise RuntimeError(f"Read verify (04 02) failed on 04 05: {r[:8].hex()}")
                 got = struct.unpack_from("<H", r, 4)[0]
@@ -634,8 +655,7 @@ class HidrawDevice:
             for i in range(expected_chunks):
                 _set_feature(self.fd, payload[i * 64 : (i + 1) * 64])
 
-            _set_feature(self.fd, _pkt(0x04, 0x02))
-            r = _get_feature(self.fd)
+            r = _send_and_read_verify(self.fd)
             if r[:4] != b"\x04\x02\x00\x01":
                 raise RuntimeError(
                     f"Write verify (04 02) failed on 04 {write_op:02x}: {r[:8].hex()} (commit aborted)"

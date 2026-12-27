@@ -227,10 +227,9 @@ mod linux {
         let Some(path) = rule_paths.iter().find(|p| p.is_file()) else {
             return UdevRuleState::NotInstalled;
         };
-        fs::read_to_string(path).map_or_else(
-            |_| UdevRuleState::Unreadable,
-            |text| UdevRuleState::Installed(path.to_path_buf(), UdevRuleCoverage::parse(&text)),
-        )
+        fs::read_to_string(path).map_or(UdevRuleState::Unreadable, |text| {
+            UdevRuleState::Installed(path.to_path_buf(), UdevRuleCoverage::parse(&text))
+        })
     }
 
     fn is_hid_dir_name_for(name: &str, pid_hex: &str) -> bool {

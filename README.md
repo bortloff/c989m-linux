@@ -255,7 +255,7 @@ A drop-in Hyprland 0.57.2+ Lua module lives in [`hypr/c989m.lua`](hypr/c989m.lua
 
 ![Cloud Nine C989M Review & Apply Diff Modal](docs/screenshots/apply_modal.png)
 
-`c989m-linux` is feature-complete at `v1.2.0` and intentionally scoped. Beyond hardware flash safety, the boundaries below reflect deliberate engineering decisions rather than unfinished work (everything is MIT-licensed if downstream forks want to explore them):
+`c989m-linux` is feature-complete (`v1.2.x`) and intentionally scoped. Beyond hardware flash safety, the boundaries below reflect deliberate engineering decisions rather than unfinished work (everything is MIT-licensed if downstream forks want to explore them):
 
 - **Internal NOR flash endurance (`04 f0`):** On firmware `1.82.0.0`, `04 f0` erases and programs internal MCU NOR flash pages (`0x9080..0xA6BF`). Manual edits, profile applies, and explicit Hyprland submap transitions are low-frequency and safe, and diff-only flashing skips unchanged tables. Do **not** drive high-FPS lighting animations or per-window-focus loops through `c989mctl`. *(A RAM-only live RGB opcode `04 f5` exists on sibling SONiX boards, but is untested on `1.82.0.0` and intentionally not exposed.)*
 - **`settings_0x16.bin` (`0x16`/`0x17`) is intentionally read-only:** The 64-byte system settings table is backed up, structurally validated, preserved across firmware updates, and inspectable in hex, but mutating unverified firmware flags (such as `Fn` momentary vs. toggle) is deliberately excluded rather than risking undocumented NOR flash state.
